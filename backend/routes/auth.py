@@ -12,6 +12,7 @@ from jose import JWTError, jwt
 from database import get_db
 from models import User, RefreshToken
 from config import SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_MINUTES, REFRESH_TOKEN_EXPIRE_DAYS, MAX_SESSION_LIFETIME_DAYS
+from sqlalchemy.exc import IntegrityError
 import secrets
 import hashlib
 
@@ -139,19 +140,27 @@ def register(
 ):
     _rate_limit_check(http_request)
 
-    if db.query(User).filter(User.username == request.username).first():
+    username = request.username.strip()
+    email = str(request.email).strip()
+    if db.query(User).filter(User.username == username).first():
         raise HTTPException(status_code=400, detail="Username already taken")
-    if db.query(User).filter(User.email == request.email).first():
+    if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=400, detail="Email already registered")
 
     user = User(
-        username=request.username.strip(),
-        email=request.email,
+        username=username,
+        email=email,
         full_name=request.full_name.strip(),
         hashed_password=bcrypt_context.hash(request.password),
     )
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Lost a race with a concurrent registration for the same
+        # username/email — report it as a conflict, not a 500.
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Username or email already in use")
     db.refresh(user)
     return user
 

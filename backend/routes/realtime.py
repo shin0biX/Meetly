@@ -226,8 +226,7 @@ async def relay(room_code: str, target_id: str, message: dict) -> bool:
     member = _room(room_code).get(target_id)
     if member is None:
         return False
-    await member.send(message)
-    return True
+    return await member.send(message)
 
 
 def persist_chat(

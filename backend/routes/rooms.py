@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing import Annotated, Optional
 from collections import defaultdict, deque
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from database import get_db
 from models import User, Room, ChatMessage
@@ -90,7 +91,11 @@ def create_room(
     # Rooms are private by default
     room = Room(code=code, name=name[:60], owner_id=user.id, is_public=False)
     db.add(room)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Room code already in use")
     db.refresh(room)
     return RoomOut(
         id=room.id,

@@ -6,7 +6,7 @@ start without it so a misconfigured deployment fails loudly.
 import os
 
 ALGORITHM = "HS256"
-# Access tokens are short-lived (30 minutes by default) and may be renewed while valid
+# Access tokens are short-lived (20 minutes by default) and may be renewed while valid
 # (see the /auth/refresh endpoint), so active users stay signed in without
 # re-entering credentials. Override with the MEETLY_TOKEN_EXPIRE_MINUTES
 # environment variable (value in minutes) for a shorter/longer window.
