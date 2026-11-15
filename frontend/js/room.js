@@ -195,6 +195,8 @@
                 Array.from(strip.children).forEach(t => grid.insertBefore(t, strip));
                 strip.remove();
             }
+            // Never leave the waiting-room overlay stuck on hidden after a pin.
+            emptyHint?.classList.remove('hidden');
             tiles.forEach(t => t.classList.remove('pinned-main'));
 
             grid.className = '';
@@ -1181,7 +1183,7 @@
                 }
                 break;
 
-            case 'peer-left':
+            case 'peer-left': {
                 const leavingName = state.peerNames.get(data.id);
                 // Only announce peers we actually had a tile for: a peer-left
                 // for an unknown id (e.g. a stale entry reaped at join time)
@@ -1190,6 +1192,7 @@
                 state.departed.add(data.id);
                 closePeer(data.id);
                 break;
+            }
 
             case 'peer-count':
                 if (data.count <= 1) {

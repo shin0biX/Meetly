@@ -4,7 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Meetly — Pure Video Communication</title>
-    <link rel="stylesheet" href="/styles.css?v=3">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link rel="stylesheet" href="/styles.css?v=4">
 </head>
 <body style="min-height: 100vh; display: flex; flex-direction: column; justify-content: space-between;">
 
@@ -171,7 +172,7 @@
         </div>
     </div>
 
-    <script src="/js/api.js?v=15"></script>
+    <script src="/js/api.js?v=16"></script>
     <script>
         const authModal = document.getElementById('auth-modal');
         const closeAuthModal = document.getElementById('close-auth-modal');
@@ -188,8 +189,18 @@
             authModal.classList.remove('open');
         }
 
-        navSigninBtn.addEventListener('click', () => openModal('login'));
-        heroAuthBtn.addEventListener('click', () => openModal('login'));
+        // Already signed in? The nav button becomes a Dashboard shortcut
+        // instead of re-opening the auth modal.
+        if (API.getToken()) {
+            navSigninBtn.textContent = 'Dashboard';
+            navSigninBtn.addEventListener('click', () => { window.location.href = '/dashboard.html'; });
+        } else {
+            navSigninBtn.addEventListener('click', () => openModal('login'));
+        }
+        heroAuthBtn.addEventListener('click', () => {
+            if (API.getToken()) { window.location.href = '/dashboard.html'; }
+            else openModal('login');
+        });
         closeAuthModal.addEventListener('click', closeModal);
 
         heroCreateBtn.addEventListener('click', () => {
@@ -281,7 +292,7 @@
                 API.setUser({ username: res.username });
                 showToast('Welcome back, ' + res.username + '!', 'success');
                 const urlParams = new URLSearchParams(window.location.search);
-                const redirect = urlParams.get('redirect') || '/dashboard.html';
+                const redirect = safeRedirectPath(urlParams.get('redirect')) || '/dashboard.html';
                 setTimeout(() => { window.location.href = redirect; }, 300);
             } catch (err) {
                 showError(err.message);
@@ -317,7 +328,7 @@
                 API.setUser({ username: res.username });
                 showToast('Account created successfully!', 'success');
                 const urlParams = new URLSearchParams(window.location.search);
-                const redirect = urlParams.get('redirect') || '/dashboard.html';
+                const redirect = safeRedirectPath(urlParams.get('redirect')) || '/dashboard.html';
                 setTimeout(() => { window.location.href = redirect; }, 400);
             } catch (err) {
                 showError(err.message);

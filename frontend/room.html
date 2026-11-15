@@ -4,7 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Meetly — Live Room</title>
-    <link rel="stylesheet" href="/styles.css?v=3">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link rel="stylesheet" href="/styles.css?v=4">
 </head>
 <body class="room-body">
 
@@ -19,7 +20,7 @@
             <div style="width: 1px; height: 16px; background-color: var(--border);"></div>
 
             <!-- Room Code Pill with Copy -->
-            <button id="copy-room-pill" class="room-code-pill" title="Click to copy room code">
+            <button id="copy-room-pill" class="room-code-pill" title="Copy invite link">
                 <span style="font-size: 0.6875rem; color: var(--fg-tertiary); text-transform: uppercase;">ROOM /</span>
                 <span id="room-code-label" style="color: var(--accent);">...</span>
             </button>
@@ -103,7 +104,7 @@
                         <option value="">Everyone</option>
                     </select>
                     <form id="chat-form" style="display: flex; gap: 0.5rem;" onsubmit="return false;">
-                        <input id="chat-input" type="text" placeholder="Type a message..." autocomplete="off" class="input" style="flex: 1; font-size: 0.8125rem; padding: 0.5rem 0.75rem;">
+                        <input id="chat-input" type="text" placeholder="Type a message..." autocomplete="off" maxlength="1000" class="input" style="flex: 1; font-size: 0.8125rem; padding: 0.5rem 0.75rem;">
                         <button id="chat-send" type="submit" class="btn btn-primary" style="padding: 0.5rem 0.875rem;">
                             Send
                         </button>
@@ -227,7 +228,7 @@
     <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.15.14/dist/livekit-client.umd.min.js"
             integrity="sha384-NLIqHsfBYa4w/s036f4gh8zg+VXbIFGgdb7MWlQqZk2dBEtotPw9Ls94kkj/eL0q"
             crossorigin="anonymous"></script>
-    <script src="/js/api.js?v=15"></script>
-    <script src="/js/room.js?v=18"></script>
+    <script src="/js/api.js?v=16"></script>
+    <script src="/js/room.js?v=19"></script>
 </body>
 </html>

@@ -4,7 +4,8 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Meetly — Dashboard</title>
-    <link rel="stylesheet" href="/styles.css?v=3">
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link rel="stylesheet" href="/styles.css?v=4">
 </head>
 <body style="min-height: 100vh; display: flex; flex-direction: column; background-color: var(--bg);">
 
@@ -63,7 +64,7 @@
                     </p>
                 </div>
                 <div style="display: flex; gap: 0.5rem;">
-                    <input id="join-code-input" type="text" placeholder="e.g. 7F3A9B" maxlength="20" class="input input-mono" style="flex: 1;">
+                    <input id="join-code-input" type="text" placeholder="e.g. 7F3A9B" maxlength="64" class="input input-mono" style="flex: 1;">
                     <button id="join-code-btn" class="btn btn-dark" style="padding: 0.625rem 1.25rem;">
                         Join &rarr;
                     </button>
@@ -106,7 +107,7 @@
             </div>
 
             <!-- Rooms Grid -->
-            <div id="rooms-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 1.25rem;">
+            <div id="rooms-grid" style="display: grid; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); gap: 1.25rem;">
                 <!-- Loading State -->
                 <div class="card" style="opacity: 0.5; height: 120px; display: flex; align-items: center; justify-content: center; font-size: 0.8125rem; color: var(--fg-tertiary);">
                     Loading rooms...
@@ -135,7 +136,7 @@
 
                 <div class="input-group">
                     <label class="label-uppercase">Custom Room Code (Optional)</label>
-                    <input id="modal-room-code" type="text" placeholder="e.g. design1" maxlength="20" class="input input-mono">
+                    <input id="modal-room-code" type="text" placeholder="e.g. design1" maxlength="64" class="input input-mono">
                     <span style="font-size: 0.75rem; color: var(--fg-tertiary);">Leave empty for auto-generated code.</span>
                 </div>
 
@@ -152,7 +153,7 @@
         Meetly &copy; 2026 &bull; Architectural Video Infrastructure
     </footer>
 
-    <script src="/js/api.js?v=15"></script>
+    <script src="/js/api.js?v=16"></script>
     <script>
         if (!API.getToken()) {
             window.location.href = '/index.html';
@@ -167,6 +168,9 @@
         }
 
         let allRooms = [];
+        // Peer counts are fetched once per loadRooms() refresh and cached here,
+        // so the search filter never re-hits the server on every keystroke.
+        let peerCounts = {};
 
         const urlParams = new URLSearchParams(window.location.search);
         const joinParam = urlParams.get('join') || urlParams.get('room');
@@ -183,9 +187,10 @@
         async function fetchPeerCount(code) {
             try {
                 const data = await apiFetch(`/rooms/${code}/peers`);
-                return data.count || 0;
+                peerCounts[code] = data.count || 0;
+                return peerCounts[code];
             } catch {
-                return 0;
+                return peerCounts[code] || 0;
             }
         }
 
@@ -198,6 +203,8 @@
                 const rooms = await apiFetch('/rooms/');
                 allRooms = rooms;
                 document.getElementById('rooms-count-badge').textContent = rooms.length;
+                // Refresh the count cache once per explicit load/refresh.
+                await Promise.all(rooms.map(r => fetchPeerCount(r.code)));
                 renderRooms(rooms);
             } catch (err) {
                 document.getElementById('rooms-grid').innerHTML = `
@@ -210,7 +217,7 @@
             }
         }
 
-        async function renderRooms(roomsToRender) {
+        function renderRooms(roomsToRender) {
             const grid = document.getElementById('rooms-grid');
 
             if (!roomsToRender || roomsToRender.length === 0) {
@@ -225,11 +232,9 @@
                 return;
             }
 
-            const counts = await Promise.all(roomsToRender.map(r => fetchPeerCount(r.code)));
-
             grid.innerHTML = '';
-            roomsToRender.forEach((room, index) => {
-                const count = counts[index] || 0;
+            roomsToRender.forEach((room) => {
+                const count = peerCounts[room.code] || 0;
                 const card = document.createElement('div');
                 card.className = 'card card-hover';
                 card.style.display = 'flex';
@@ -239,7 +244,7 @@
                 
                 card.innerHTML = `
                     <div>
-                        <div style="display: flex; items-center: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem;">
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem;">
                             <h3 style="font-size: 1rem; font-weight: 600; letter-spacing: -0.01em;">
                                 ${escapeHtml(room.name)}
                             </h3>
@@ -317,13 +322,17 @@
             if (e.key === 'Enter') handleJoinByCode();
         });
 
-        // Search rooms
+        // Search rooms (debounced; renders from the local list + cached counts)
+        let searchDebounce = null;
         document.getElementById('search-rooms').addEventListener('input', (e) => {
-            const query = e.target.value.trim().toLowerCase();
-            const filtered = allRooms.filter(r => 
-                r.name.toLowerCase().includes(query) || r.code.toLowerCase().includes(query)
-            );
-            renderRooms(filtered);
+            clearTimeout(searchDebounce);
+            searchDebounce = setTimeout(() => {
+                const query = e.target.value.trim().toLowerCase();
+                const filtered = allRooms.filter(r =>
+                    r.name.toLowerCase().includes(query) || r.code.toLowerCase().includes(query)
+                );
+                renderRooms(filtered);
+            }, 250);
         });
 
         document.getElementById('refresh-rooms-btn').addEventListener('click', loadRooms);

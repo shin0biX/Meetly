@@ -125,6 +125,15 @@ function escapeHtml(str) {
     return String(str).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
 }
 
+// Only same-origin relative paths are allowed as post-login redirect targets
+// (open-redirect guard: ?redirect=https://evil.com must be rejected).
+function safeRedirectPath(url) {
+    if (typeof url !== 'string') return null;
+    const trimmed = url.trim();
+    if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return trimmed;
+    return null;
+}
+
 // Copy text to clipboard with fallback and toast feedback
 async function copyToClipboard(text, customMessage) {
     let success = false;
