@@ -167,6 +167,10 @@
         }
 
         let allRooms = [];
+        // Guards against out-of-order renders: renderRooms() awaits a peer
+        // count per room, so rapid typing in the filter could let an older,
+        // slower render overwrite a newer one.
+        let renderSeq = 0;
 
         const urlParams = new URLSearchParams(window.location.search);
         const joinParam = urlParams.get('join') || urlParams.get('room');
@@ -212,8 +216,10 @@
 
         async function renderRooms(roomsToRender) {
             const grid = document.getElementById('rooms-grid');
+            const seq = ++renderSeq;
 
             if (!roomsToRender || roomsToRender.length === 0) {
+                if (seq !== renderSeq) return;
                 grid.innerHTML = `
                     <div class="card" style="grid-column: 1 / -1; text-align: center; padding: 3rem 1.5rem; display: flex; flex-direction: column; align-items: center; gap: 0.5rem;">
                         <div style="font-size: 0.9375rem; font-weight: 500;">No meeting rooms created yet</div>
@@ -226,6 +232,7 @@
             }
 
             const counts = await Promise.all(roomsToRender.map(r => fetchPeerCount(r.code)));
+            if (seq !== renderSeq) return;
 
             grid.innerHTML = '';
             roomsToRender.forEach((room, index) => {
@@ -234,12 +241,12 @@
                 card.className = 'card card-hover';
                 card.style.display = 'flex';
                 card.style.flexDirection = 'column';
-                card.style.justifySpaceBetween = 'space-between';
+                card.style.justifyContent = 'space-between';
                 card.style.gap = '1rem';
                 
                 card.innerHTML = `
                     <div>
-                        <div style="display: flex; items-center: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem;">
+                        <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem;">
                             <h3 style="font-size: 1rem; font-weight: 600; letter-spacing: -0.01em;">
                                 ${escapeHtml(room.name)}
                             </h3>
