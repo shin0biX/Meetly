@@ -7,6 +7,7 @@ from typing import Annotated, Optional
 from collections import defaultdict, deque
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import or_
 
 from database import get_db
 from models import User, Room, ChatMessage
@@ -21,15 +22,30 @@ router = APIRouter(prefix="/rooms", tags=["rooms"])
 # moved to a shared store such as Redis.
 ROOM_CREATION_LIMIT = 10
 ROOM_CREATION_WINDOW = timedelta(hours=1)
+MAX_ROOM_RATE_KEYS = 10000
 _room_creation_attempts: dict[int, deque[datetime]] = defaultdict(deque)
+_last_room_rate_cleanup: Optional[datetime] = None
 
 
 def check_room_creation_rate_limit(user_id: int) -> None:
+    global _last_room_rate_cleanup
     now = datetime.now(timezone.utc)
     attempts = _room_creation_attempts[user_id]
     cutoff = now - ROOM_CREATION_WINDOW
     while attempts and attempts[0] <= cutoff:
         attempts.popleft()
+    if len(_room_creation_attempts) > 4096 and (
+        _last_room_rate_cleanup is None or now - _last_room_rate_cleanup >= ROOM_CREATION_WINDOW
+    ):
+        _last_room_rate_cleanup = now
+        for uid, seen in list(_room_creation_attempts.items()):
+            if uid != user_id and (not seen or seen[-1] <= cutoff):
+                _room_creation_attempts.pop(uid, None)
+    if len(_room_creation_attempts) >= MAX_ROOM_RATE_KEYS:
+        for uid in _room_creation_attempts:
+            if uid != user_id:
+                _room_creation_attempts.pop(uid, None)
+                break
     if len(attempts) >= ROOM_CREATION_LIMIT:
         raise HTTPException(
             status_code=429,
@@ -68,7 +84,7 @@ def generate_room_code() -> str:
     return secrets.token_hex(16)
 
 
-ROOM_CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+ROOM_CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 
 
 # Creating a room REQUIRES being logged in
@@ -84,7 +100,7 @@ def create_room(
     if not code:
         code = generate_room_code()
     if not ROOM_CODE_PATTERN.fullmatch(code):
-        raise HTTPException(status_code=400, detail="Room code may contain only letters, numbers, hyphens, and underscores")
+        raise HTTPException(status_code=400, detail="Room code must be 6-64 characters and contain only letters, numbers, hyphens, and underscores")
     if db.query(Room).filter(Room.code == code).first():
         raise HTTPException(status_code=400, detail="Room code already in use")
 
@@ -206,62 +222,52 @@ def room_messages(
     if not is_active_member:
         raise HTTPException(status_code=403, detail="Active meeting membership required")
 
-    # Walk newest-first until we have `limit` messages the viewer may see.
-    # A fixed limit*3 over-fetch was not enough: if the newest rows were DMs
-    # between other members, a participant could get an empty history even
-    # though older public messages existed. Keyset pagination keeps scanning
-    # without loading the whole room into memory.
-    fetch_limit = max(limit * 3, 50)
-    cursor_id: Optional[int] = None
+    # Apply DM visibility in SQL. The previous keyset scan was correct but
+    # could walk an entire room of other people's private messages before
+    # finding one visible row, making history requests increasingly expensive.
+    visibility = [
+        ChatMessage.is_private.is_(False),
+        ChatMessage.is_private.is_(None),  # legacy rows before the DM columns
+    ]
+    if user is not None:
+        visibility.extend([
+            ChatMessage.user_id == user.id,
+            ChatMessage.recipient_user_id == user.id,
+        ])
+    if verified_guest_id:
+        visibility.extend([
+            ChatMessage.sender_guest_id == verified_guest_id,
+            ChatMessage.recipient_guest_id == verified_guest_id,
+        ])
+
+    messages = (
+        db.query(ChatMessage)
+        .outerjoin(User, ChatMessage.user_id == User.id)
+        .filter(ChatMessage.room_id == room.id, or_(*visibility))
+        .order_by(ChatMessage.id.desc())
+        .limit(limit)
+        .all()
+    )
     result = []
-    while len(result) < limit:
-        query = (
-            db.query(ChatMessage)
-            .outerjoin(User, ChatMessage.user_id == User.id)
-            .filter(ChatMessage.room_id == room.id)
-        )
-        if cursor_id is not None:
-            query = query.filter(ChatMessage.id < cursor_id)
-        messages = query.order_by(ChatMessage.id.desc()).limit(fetch_limit).all()
-        if not messages:
-            break
-
-        for m in messages:
-            if m.is_private:
-                visible = False
-                if user is not None:
-                    if m.user_id == user.id or m.recipient_user_id == user.id:
-                        visible = True
-                if not visible and verified_guest_id:
-                    if verified_guest_id in (m.sender_guest_id, m.recipient_guest_id):
-                        visible = True
-                if not visible:
-                    continue
-
-            # created_at is stored as naive UTC in SQLite; mark it timezone-aware so
-            # the frontend's new Date(...) converts it to the viewer's local time
-            # instead of misreading UTC as local time (the old chat-time bug).
-            ts = m.created_at
-            if ts is not None and ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            result.append(
-                MessageOut(
-                    id=m.id,
-                    text=m.text,
-                    username=m.sender_name or (m.user.username if m.user else "Guest"),
-                    created_at=ts,
-                    is_private=bool(m.is_private),
-                    to_name=m.recipient_name if m.is_private else None,
-                    is_self=(
-                        (user is not None and m.user_id == user.id)
-                        or (user is None and verified_guest_id is not None and m.sender_guest_id == verified_guest_id)
-                    ),
-                )
+    for m in messages:
+        # created_at is stored as naive UTC in SQLite; mark it timezone-aware so
+        # the frontend's new Date(...) converts it to the viewer's local time
+        # instead of misreading UTC as local time (the old chat-time bug).
+        ts = m.created_at
+        if ts is not None and ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        result.append(
+            MessageOut(
+                id=m.id,
+                text=m.text,
+                username=m.sender_name or (m.user.username if m.user else "Guest"),
+                created_at=ts,
+                is_private=bool(m.is_private),
+                to_name=m.recipient_name if m.is_private else None,
+                is_self=(
+                    (user is not None and m.user_id == user.id)
+                    or (user is None and verified_guest_id is not None and m.sender_guest_id == verified_guest_id)
+                ),
             )
-            if len(result) >= limit:
-                break
-
-        cursor_id = messages[-1].id
-        if len(messages) < fetch_limit:
-            break
+        )
     return list(reversed(result))

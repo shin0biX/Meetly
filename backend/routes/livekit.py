@@ -20,6 +20,7 @@ import os
 import re
 import time
 from collections import defaultdict, deque
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -63,14 +64,21 @@ def _load_env() -> None:
 def is_livekit_configured() -> bool:
     """True when media should be routed through LiveKit (server decision)."""
     _load_env()
-    return bool(LIVEKIT_API_KEY and LIVEKIT_API_SECRET and LIVEKIT_URL)
+    return bool(
+        LIVEKIT_API_KEY
+        and LIVEKIT_API_SECRET
+        and LIVEKIT_URL.startswith(("ws://", "wss://"))
+    )
 
 
 # Lightweight per-IP limiter for the token endpoint.
 _rate_store: dict[str, deque] = defaultdict(deque)
+_last_rate_cleanup = 0.0
+MAX_RATE_STORE_KEYS = 10000
 
 
 def _rate_limit(request: Request, max_requests: int = 30, window: float = 60.0) -> None:
+    global _last_rate_cleanup
     now = time.monotonic()
     ip = request.client.host if request.client else "unknown"
     q = _rate_store[ip]
@@ -80,9 +88,15 @@ def _rate_limit(request: Request, max_requests: int = 30, window: float = 60.0) 
     if len(q) >= max_requests:
         raise HTTPException(status_code=429, detail="Too many requests. Please try again later.")
     q.append(now)
-    if len(_rate_store) > 4096:
+    if len(_rate_store) > 4096 and now - _last_rate_cleanup >= window:
+        _last_rate_cleanup = now
         for k in [k for k, v in _rate_store.items() if not v or v[-1] <= cutoff]:
             _rate_store.pop(k, None)
+    if len(_rate_store) >= MAX_RATE_STORE_KEYS:
+        for key in _rate_store:
+            if key != ip:
+                _rate_store.pop(key, None)
+                break
 
 
 security = HTTPBearer(auto_error=False)
@@ -128,7 +142,7 @@ def get_livekit_token(
     # fresh LiveKit credential after leaving the room.
     from routes.realtime import ROOMS
     member = ROOMS.get(room_code, {}).get(identity)
-    if member is None:
+    if member is None or member.dead:
         raise HTTPException(status_code=403, detail="Active meeting membership required")
 
     _load_env()
@@ -140,7 +154,7 @@ def get_livekit_token(
 
     display_name = payload.get("name") if isinstance(payload.get("name"), str) else identity
     from livekit.api import AccessToken, VideoGrants
-    grants = VideoGrants(room_join=True, room=room_code, can_publish=True, can_subscribe=True, can_publish_data=True)
+    grants = VideoGrants(room_join=True, room=room_code, can_publish=True, can_subscribe=True, can_publish_data=False)
     token = (AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET)
              .with_identity(identity)
              .with_name(display_name.strip()[:60] or identity)
@@ -177,14 +191,80 @@ async def remove_livekit_participant(room_code: str, identity: str) -> None:
             RoomParticipantIdentity(
                 room=room_code,
                 identity=identity,
-                # Explicitly revoke media tokens issued before the removal,
-                # with a one-minute clock-skew buffer. The old code referenced
-                # api.proto_room, which does not exist in current livekit-api
-                # releases, so every removal failed silently in the caller's
-                # exception handler.
-                revoke_token_ts=int(time.time()) - 60,
+                # Revoke media tokens issued at or before this removal. Using
+                # now-60 left the just-issued token newer than the cutoff, so
+                # it could reconnect immediately.
+                revoke_token_ts=int(time.time()),
             )
         )
+
+
+async def set_livekit_media_muted(
+    room_code: str,
+    identity: str,
+    *,
+    mic_muted: Optional[bool] = None,
+    cam_muted: Optional[bool] = None,
+) -> None:
+    """Apply host microphone/camera restrictions to current SFU tracks."""
+    _load_env()
+    if not is_livekit_configured():
+        return
+    from livekit import api
+    from livekit.protocol.models import TrackSource
+    from livekit.protocol.room import ListParticipantsRequest, MuteRoomTrackRequest
+
+    service_url = LIVEKIT_URL
+    if service_url.startswith("wss://"):
+        service_url = "https://" + service_url[len("wss://"):]
+    elif service_url.startswith("ws://"):
+        service_url = "http://" + service_url[len("ws://"):]
+
+    async with api.LiveKitAPI(
+        url=service_url,
+        api_key=LIVEKIT_API_KEY,
+        api_secret=LIVEKIT_API_SECRET,
+    ) as lkapi:
+        participants = await lkapi.room.list_participants(ListParticipantsRequest(room=room_code))
+        participant = next((p for p in participants.participants if p.identity == identity), None)
+        if participant is None:
+            return
+        for track in participant.tracks:
+            if track.source == TrackSource.MICROPHONE and mic_muted is not None:
+                await lkapi.room.mute_published_track(MuteRoomTrackRequest(
+                    room=room_code, identity=identity, track_sid=track.sid, muted=mic_muted
+                ))
+            elif track.source == TrackSource.CAMERA and cam_muted is not None:
+                await lkapi.room.mute_published_track(MuteRoomTrackRequest(
+                    room=room_code, identity=identity, track_sid=track.sid, muted=cam_muted
+                ))
+
+
+async def set_livekit_publish_allowed(room_code: str, identity: str, allowed: bool) -> None:
+    """Constrain future publications while a host restriction is active."""
+    _load_env()
+    if not is_livekit_configured():
+        return
+    from livekit import api
+    from livekit.protocol.models import ParticipantPermission
+    from livekit.protocol.room import UpdateParticipantRequest
+
+    service_url = LIVEKIT_URL
+    if service_url.startswith("wss://"):
+        service_url = "https://" + service_url[len("wss://"):]
+    elif service_url.startswith("ws://"):
+        service_url = "http://" + service_url[len("ws://"):]
+
+    async with api.LiveKitAPI(
+        url=service_url,
+        api_key=LIVEKIT_API_KEY,
+        api_secret=LIVEKIT_API_SECRET,
+    ) as lkapi:
+        await lkapi.room.update_participant(UpdateParticipantRequest(
+            room=room_code,
+            identity=identity,
+            permission=ParticipantPermission(can_publish=allowed, can_subscribe=True),
+        ))
 
 
 def create_meeting_ticket(room_code: str, client_id: str, display_name: str) -> str:

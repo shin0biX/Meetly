@@ -18,7 +18,7 @@ from jose import JWTError, jwt
 from database import SessionLocal, get_db
 from models import User, Room, ChatMessage
 from routes.auth import get_current_user
-from config import SECRET_KEY, ALGORITHM, ALLOWED_ORIGINS, is_allowed_origin, GUEST_TOKEN_EXPIRE_HOURS
+from config import SECRET_KEY, ALGORITHM, is_allowed_origin, GUEST_TOKEN_EXPIRE_HOURS
 from routes.turn import issue_turn_ticket, revoke_turn_ticket
 from routes.livekit import is_livekit_configured, create_meeting_ticket
 
@@ -38,6 +38,9 @@ WS_AUTH_TIMEOUT_SECONDS = 10
 WS_HEARTBEAT_SECONDS = 25
 # A peer that stops reading must not stall broadcasts/reaping forever.
 WS_SEND_TIMEOUT_SECONDS = 5
+# Revalidate long-lived sockets so logout-all/token expiry also terminates
+# established signaling and LiveKit sessions, not just future HTTP requests.
+WS_AUTH_RECHECK_SECONDS = 60
 # Rooms currently being reaped — guards against recursion, because the
 # corrected peer-count broadcast can itself discover more dead sockets.
 _REAPING: set[str] = set()
@@ -114,6 +117,56 @@ def verify_guest_token(token: str, room_code: str) -> Optional[dict]:
         return None
 
 
+def _load_room_auth(room_code: str, token_user_id: Optional[int]):
+    """Load room/user auth state in a worker thread.
+
+    The WebSocket endpoint is async; running synchronous SQLite queries in it
+    can block every socket for the database busy timeout when another request
+    holds a write lock.
+    """
+    db = SessionLocal()
+    try:
+        room = db.query(Room).filter(Room.code == room_code).first()
+        if room is None:
+            return None
+        user = db.query(User).filter(User.id == token_user_id).first() if token_user_id is not None else None
+        return {
+            "room_id": room.id,
+            "room_owner_id": room.owner_id,
+            "user_id": user.id if user else None,
+            "username": user.username if user else None,
+            "token_version": user.token_version if user else None,
+        }
+    finally:
+        db.close()
+
+
+def _user_token_version_current(user_id: int, expected_version) -> bool:
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id).first()
+        return bool(user and user.token_version == expected_version)
+    finally:
+        db.close()
+
+
+async def _connection_auth_valid(
+    token: str,
+    guest_token: str,
+    room_code: str,
+    user_id: Optional[int],
+) -> bool:
+    if user_id is not None:
+        try:
+            payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        except JWTError:
+            return False
+        return await asyncio.to_thread(
+            _user_token_version_current, user_id, payload.get("ver")
+        )
+    return verify_guest_token(guest_token, room_code) is not None
+
+
 class RoomMember:
     def __init__(self, client_id: str, name: str, websocket: WebSocket, user_id: Optional[int] = None, guest_id: Optional[str] = None, is_owner: bool = False, is_original_owner: bool = False, connection_id: Optional[str] = None):
         self.client_id = client_id
@@ -172,6 +225,81 @@ class RoomMember:
 
 # room_code -> {client_id: RoomMember}
 ROOMS: Dict[str, Dict[str, RoomMember]] = {}
+
+# Connection-scoped roles are otherwise lost on refresh. Keep promoted hosts
+# by stable account/guest identity for the lifetime of an active room.
+ROOM_HOSTS: Dict[str, set[str]] = {}
+# Host restrictions survive reconnect by stable identity.
+ROOM_FORCED: Dict[str, Dict[str, dict]] = {}
+# Kicked identities cannot immediately rejoin with the same signed credential.
+ROOM_BANS: Dict[str, Dict[str, float]] = {}
+ROOM_BAN_TTL_SECONDS = 60 * 60
+
+
+def _identity_key(user_id: Optional[int], guest_id: Optional[str]) -> Optional[str]:
+    if user_id is not None:
+        return f"user:{user_id}"
+    if guest_id is not None:
+        return f"guest:{guest_id}"
+    return None
+
+
+def _member_identity(member: "RoomMember") -> Optional[str]:
+    return _identity_key(member.user_id, member.guest_id)
+
+
+def _identity_members(room_code: str, identity: Optional[str]):
+    if not identity:
+        return []
+    return [
+        member for member in ROOMS.get(room_code, {}).values()
+        if _member_identity(member) == identity
+    ]
+
+
+def _has_forced_media(room_code: str, identity: Optional[str]) -> bool:
+    if not identity:
+        return False
+    state = ROOM_FORCED.get(room_code, {}).get(identity, {})
+    return bool(state.get("mic") or state.get("cam"))
+
+
+def _is_banned(room_code: str, identity: Optional[str]) -> bool:
+    if not identity:
+        return False
+    bans = ROOM_BANS.get(room_code)
+    if not bans:
+        return False
+    now = time.monotonic()
+    for key, expiry in list(bans.items()):
+        if expiry <= now:
+            bans.pop(key, None)
+    if not bans:
+        ROOM_BANS.pop(room_code, None)
+        return False
+    return identity in bans
+
+
+def _ban_identity(room_code: str, identity: Optional[str]) -> None:
+    if identity:
+        ROOM_BANS.setdefault(room_code, {})[identity] = time.monotonic() + ROOM_BAN_TTL_SECONDS
+    if len(ROOM_BANS) > 4096:
+        now = time.monotonic()
+        for code, bans in list(ROOM_BANS.items()):
+            for key, expiry in list(bans.items()):
+                if expiry <= now:
+                    bans.pop(key, None)
+            if not bans:
+                ROOM_BANS.pop(code, None)
+        while len(ROOM_BANS) > 4096:
+            ROOM_BANS.pop(next(iter(ROOM_BANS)), None)
+
+
+def _clear_room_state(room_code: str) -> None:
+    ROOM_HOSTS.pop(room_code, None)
+    ROOM_FORCED.pop(room_code, None)
+    # Keep kick bans for their TTL even if the host leaves and the active
+    # roster becomes empty; otherwise moderation can be bypassed immediately.
 
 # room_code -> client_id currently spotlighted by a host for everyone (or None)
 SPOTLIGHTS: Dict[str, Optional[str]] = {}
@@ -260,6 +388,7 @@ async def reap_dead_members(room_code: str, exclude: Optional[str] = None) -> No
                 if ROOMS.get(room_code) is room_members:
                     ROOMS.pop(room_code, None)
                     SPOTLIGHTS.pop(room_code, None)
+                    _clear_room_state(room_code)
                 return
 
             if not changed:
@@ -293,8 +422,14 @@ async def _promote_successor(room_code: str, exclude: Optional[str] = None) -> O
         return None
     successor = next((m for m in live_members if m.is_owner), None) or live_members[0]
     if successor.is_owner:
+        identity = _member_identity(successor)
+        if identity and not successor.is_original_owner:
+            ROOM_HOSTS.setdefault(room_code, set()).add(identity)
         return successor
     successor.is_owner = True
+    identity = _member_identity(successor)
+    if identity:
+        ROOM_HOSTS.setdefault(room_code, set()).add(identity)
     # A newcomer being promoted by join-time reaping learns its role from the
     # joined message, which must be the first protocol message it receives.
     if successor.client_id != exclude:
@@ -353,9 +488,10 @@ def persist_chat(
     recipient_user_id: Optional[int] = None,
     recipient_guest_id: Optional[str] = None,
     recipient_name: Optional[str] = None,
-) -> None:
+) -> Optional[int]:
     """Persist a chat message. Never raises: a storage failure must NOT take
     down the WebSocket connection (chat still broadcasts even if saving fails)."""
+    msg_id: Optional[int] = None
     try:
         msg = ChatMessage(
             room_id=room_id, user_id=user_id, sender_name=sender_name, text=text,
@@ -367,15 +503,17 @@ def persist_chat(
         )
         db.add(msg)
         db.commit()
+        msg_id = msg.id
     except Exception as e:
         try:
             db.rollback()
         except Exception:
             pass
         print(f"[meetly] chat persist failed (non-fatal): {e}")
+    return msg_id
 
 
-def persist_chat_in_thread(*args, **kwargs) -> None:
+def persist_chat_in_thread(*args, **kwargs) -> Optional[int]:
     """Open a session in a worker thread and persist one chat message.
 
     SQLite's busy timeout can block for seconds. Running the synchronous
@@ -384,7 +522,7 @@ def persist_chat_in_thread(*args, **kwargs) -> None:
     """
     db = SessionLocal()
     try:
-        persist_chat(db, *args, **kwargs)
+        return persist_chat(db, *args, **kwargs)
     finally:
         db.close()
 
@@ -471,62 +609,71 @@ async def websocket_endpoint(
     display_name: str = ""
     is_owner: bool = False
 
-    # Validate room existence first
-    db = SessionLocal()
-    try:
-        room = db.query(Room).filter(Room.code == room_code).first()
-        if room is None:
-            await websocket.close(code=4404, reason="Room not found")
+    # Decode the user token before the database hop. Authentication modes are
+    # mutually exclusive: an invalid user token must never fall through to
+    # guest authentication.
+    token_payload = None
+    if token:
+        try:
+            token_payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        except JWTError:
+            await websocket.close(code=4401, reason="Invalid or expired authentication")
             return
+        token_user_id = token_payload.get("id")
+        if not token_user_id:
+            await websocket.close(code=4401, reason="Invalid authentication")
+            return
+    else:
+        token_user_id = None
 
-        room_id: int = room.id
-        room_owner_id: int = room.owner_id
+    auth_state = await asyncio.to_thread(_load_room_auth, room_code, token_user_id)
+    if auth_state is None:
+        await websocket.close(code=4404, reason="Room not found")
+        return
 
-        # Authentication modes are mutually exclusive. If a client supplies a
-        # user access token, it must be valid; an invalid user token must NEVER
-        # silently fall through into guest authentication. This prevents stale
-        # credentials from changing the participant's identity/privileges.
-        if token:
-            try:
-                payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-            except JWTError:
-                await websocket.close(code=4401, reason="Invalid or expired authentication")
-                return
+    room_id: int = auth_state["room_id"]
+    room_owner_id: int = auth_state["room_owner_id"]
 
-            token_user_id = payload.get("id")
-            if not token_user_id:
-                await websocket.close(code=4401, reason="Invalid authentication")
-                return
+    if token:
+        if auth_state["user_id"] is None or token_payload.get("ver") != auth_state["token_version"]:
+            await websocket.close(code=4401, reason="Invalid authentication")
+            return
+        user_id = auth_state["user_id"]
+        display_name = auth_state["username"]
+        is_owner = (user_id == room_owner_id)
 
-            user = db.query(User).filter(User.id == token_user_id).first()
-            if not user or payload.get("ver") != user.token_version:
-                await websocket.close(code=4401, reason="Invalid authentication")
-                return
+    # No user token means this is the guest path. A signed credential is
+    # required once the browser already has one; otherwise this is a first
+    # guest join and the server creates the room-bound credential below.
+    if not user_id:
+        guest_claims = verify_guest_token(guest_token, room_code) if guest_token else None
+        if guest_token and guest_claims is None:
+            await websocket.close(code=4401, reason="Invalid guest token")
+            return
+        if guest_claims:
+            stable_guest_id = guest_claims["gid"]
+            display_name = str(guest_claims.get("display") or "Guest")[:30]
+        else:
+            from uuid import uuid4
+            stable_guest_id = str(uuid4())
+            display_name = guest_name[:30] if guest_name else f"Guest_{secrets.token_hex(2)}"
+            guest_token = create_guest_token(stable_guest_id, room_code, display_name)
+        is_owner = False
 
-            user_id = user.id
-            display_name = user.username
-            is_owner = (user.id == room_owner_id)
-
-        # No user token means this is the guest path. A signed credential is
-        # required once the browser already has one; otherwise this is a first
-        # guest join and the server creates the room-bound credential below.
-        if not user_id:
-            guest_claims = verify_guest_token(guest_token, room_code) if guest_token else None
-            if guest_token and guest_claims is None:
-                await websocket.close(code=4401, reason="Invalid guest token")
-                return
-            if guest_claims:
-                stable_guest_id = guest_claims["gid"]
-                display_name = str(guest_claims.get("display") or "Guest")[:30]
-            else:
-                from uuid import uuid4
-                stable_guest_id = str(uuid4())
-                display_name = guest_name[:30] if guest_name else f"Guest_{secrets.token_hex(2)}"
-                guest_token = create_guest_token(stable_guest_id, room_code, display_name)
-            is_owner = False
-
-    finally:
-        db.close()
+    identity = _identity_key(user_id, stable_guest_id)
+    if _is_banned(room_code, identity):
+        try:
+            await asyncio.wait_for(
+                websocket.send_json({
+                    "type": "kicked",
+                    "reason": "You were removed from this room by the host.",
+                }),
+                timeout=WS_SEND_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            pass
+        await websocket.close(code=4403, reason="Removed by host")
+        return
 
     room_members = _room(room_code)
 
@@ -572,10 +719,19 @@ async def websocket_endpoint(
         websocket=websocket,
         user_id=user_id,
         guest_id=stable_guest_id,
-        is_owner=is_owner,
+        is_owner=is_owner or (identity in ROOM_HOSTS.get(room_code, set())),
         is_original_owner=is_owner,
         connection_id=connection_id,
     )
+    forced = ROOM_FORCED.get(room_code, {}).get(identity, {})
+    if forced.get("mic"):
+        member.host_muted = True
+        member.mic_on = False
+        member.mic_on_before_force = forced.get("mic_before")
+    if forced.get("cam"):
+        member.host_cam_off = True
+        member.cam_on = False
+        member.cam_on_before_force = forced.get("cam_before")
     # TURN authorization is issued only after the participant has passed the
     # WebSocket room authentication. The ticket is short-lived and revoked when
     # the participant disconnects.
@@ -609,6 +765,10 @@ async def websocket_endpoint(
             "name": display_name,
             "is_owner": member.is_owner,
             "is_original_owner": member.is_original_owner,
+            "mic_on": member.mic_on,
+            "cam_on": member.cam_on,
+            "host_muted": member.host_muted,
+            "host_cam_off": member.host_cam_off,
             "peers": peers,
             "spotlight": SPOTLIGHTS.get(room_code),
             "media": "livekit" if use_livekit else "p2p",
@@ -639,10 +799,19 @@ async def websocket_endpoint(
         await broadcast_peer_count(room_code)
 
         event_buckets: Dict[str, Deque[float]] = defaultdict(deque)
-        malformed_messages = 0
+        malformed_times: Deque[float] = deque()
         missed_heartbeats = 0
+        last_auth_recheck = time.monotonic()
 
         while True:
+            if time.monotonic() - last_auth_recheck >= WS_AUTH_RECHECK_SECONDS:
+                auth_valid = await _connection_auth_valid(
+                    token, guest_token, room_code, user_id
+                )
+                last_auth_recheck = time.monotonic()
+                if not auth_valid:
+                    await websocket.close(code=4401, reason="Authentication expired or revoked")
+                    break
             try:
                 raw = await asyncio.wait_for(
                     _receive_text_frame(websocket), timeout=WS_HEARTBEAT_SECONDS
@@ -667,25 +836,44 @@ async def websocket_endpoint(
                 break
             try:
                 data = json.loads(raw)
-            except json.JSONDecodeError:
-                malformed_messages += 1
-                if malformed_messages >= 10:
+            except ValueError:
+                malformed_times.append(time.monotonic())
+                cutoff = time.monotonic() - 60
+                while malformed_times and malformed_times[0] <= cutoff:
+                    malformed_times.popleft()
+                if len(malformed_times) >= 10:
                     await websocket.close(code=1008, reason="Too many malformed messages")
                     break
                 continue
 
             if not isinstance(data, dict):
-                malformed_messages += 1
-                if malformed_messages >= 10:
+                malformed_times.append(time.monotonic())
+                cutoff = time.monotonic() - 60
+                while malformed_times and malformed_times[0] <= cutoff:
+                    malformed_times.popleft()
+                if len(malformed_times) >= 10:
                     await websocket.close(code=1008, reason="Too many malformed messages")
                     break
                 continue
-            malformed_messages = 0
             mtype = data.get("type")
+            # A kick/replacement can remove this member while its receive loop
+            # is awaiting I/O. Never let the stale socket keep chatting or
+            # exercising host privileges until the transport closes.
+            if room_members.get(client_id) is not member:
+                break
             bucket = _event_bucket(mtype)
             if not _allow_event(event_buckets, bucket):
                 # Drop excess events instead of disconnecting legitimate users
-                # because browsers can briefly burst ICE candidates.
+                # because browsers can briefly burst ICE candidates. Chat is
+                # acknowledged explicitly so a rate-limited message is not
+                # falsely shown as sent.
+                if mtype == "chat":
+                    client_msg_id = data.get("client_msg_id")
+                    if isinstance(client_msg_id, str) and client_msg_id:
+                        await member.send({
+                            "type": "chat-rejected", "client_msg_id": client_msg_id[:64],
+                            "reason": "You are sending messages too quickly.",
+                        })
                 continue
 
             if mtype == "offer":
@@ -719,6 +907,11 @@ async def websocket_endpoint(
                 text = text.strip()
                 if not text:
                     continue
+                client_msg_id = data.get("client_msg_id")
+                if not isinstance(client_msg_id, str) or not client_msg_id:
+                    client_msg_id = None
+                else:
+                    client_msg_id = client_msg_id[:64]
 
                 dm_target_id = data.get("to")
                 if dm_target_id is not None and dm_target_id != "":
@@ -726,12 +919,22 @@ async def websocket_endpoint(
                     # used to raise TypeError (unhashable) and falsy values
                     # such as false/0 silently turned a private draft public.
                     if not isinstance(dm_target_id, str):
+                        if client_msg_id:
+                            await member.send({
+                                "type": "chat-rejected", "client_msg_id": client_msg_id,
+                                "reason": "Invalid private-message recipient.",
+                            })
                         continue
                     # Direct message: only the sender and the target ever see it.
                     target_member = room_members.get(dm_target_id)
                     if not target_member or dm_target_id == client_id:
+                        if client_msg_id:
+                            await member.send({
+                                "type": "chat-rejected", "client_msg_id": client_msg_id,
+                                "reason": "The recipient is no longer in the room.",
+                            })
                         continue
-                    await asyncio.to_thread(
+                    persisted_id = await asyncio.to_thread(
                         persist_chat_in_thread,
                         room_id, member.user_id, member.name, text,
                         is_private=True,
@@ -740,21 +943,36 @@ async def websocket_endpoint(
                         recipient_guest_id=target_member.guest_id,
                         recipient_name=target_member.name,
                     )
+                    if room_members.get(client_id) is not member:
+                        break
                     await target_member.send({
                         "type": "chat", "from": client_id, "name": member.name,
-                        "text": text, "private": True,
+                        "text": text, "private": True, "id": persisted_id,
                         "to": dm_target_id, "to_name": target_member.name,
                     })
+                    if client_msg_id:
+                        await member.send({
+                            "type": "chat-ack", "client_msg_id": client_msg_id,
+                            "persisted": persisted_id is not None,
+                        })
                 else:
-                    await asyncio.to_thread(
+                    persisted_id = await asyncio.to_thread(
                         persist_chat_in_thread,
                         room_id, member.user_id, member.name, text,
                         sender_guest_id=member.guest_id,
                     )
+                    if room_members.get(client_id) is not member:
+                        break
                     await broadcast(room_code, {
                         "type": "chat", "from": client_id,
                         "name": member.name, "text": text, "private": False,
+                        "id": persisted_id,
                     }, exclude=client_id)
+                    if client_msg_id:
+                        await member.send({
+                            "type": "chat-ack", "client_msg_id": client_msg_id,
+                            "persisted": persisted_id is not None,
+                        })
             elif mtype == "kick":
                 if not member.is_owner:
                     continue
@@ -762,30 +980,36 @@ async def websocket_endpoint(
                 if isinstance(target_id, str) and target_id != client_id and target_id in room_members:
                     target_member = room_members.get(target_id)
                     if target_member and _can_host_act_on(member, target_member):
-                        await target_member.send({
-                            "type": "kicked",
-                            "reason": "You were removed from the call by the room creator."
-                        })
-                        # Remove the member from the authoritative roster BEFORE
-                        # closing the socket. That makes the disconnect handler see
-                        # this as an intentionally removed connection and prevents
-                        # duplicate peer-left events or stale cleanup races.
-                        room_members.pop(target_id, None)
-                        revoke_turn_ticket(target_member.turn_ticket)
-                        if use_livekit:
+                        target_identity = _member_identity(target_member)
+                        affected = _identity_members(room_code, target_identity)
+                        _ban_identity(room_code, target_identity)
+                        if target_identity:
+                            ROOM_HOSTS.get(room_code, set()).discard(target_identity)
+                            ROOM_FORCED.get(room_code, {}).pop(target_identity, None)
+                        # Commit every tab's moderation before any potentially
+                        # slow socket/provider await.
+                        for victim in affected:
+                            room_members.pop(victim.client_id, None)
+                            revoke_turn_ticket(victim.turn_ticket)
+                        for victim in affected:
+                            await victim.send({
+                                "type": "kicked",
+                                "reason": "You were removed from this room by the room creator."
+                            })
                             try:
-                                from routes.livekit import remove_livekit_participant
-                                await remove_livekit_participant(room_code, target_id)
-                            except Exception as exc:
-                                print(f"[meetly] failed to remove kicked LiveKit participant: {exc}")
-                        try:
-                            await target_member.websocket.close(code=4403, reason="Removed by host")
-                        except Exception:
-                            pass
-                        await broadcast(room_code, {"type": "peer-left", "id": target_id})
-                        if SPOTLIGHTS.get(room_code) == target_id:
-                            SPOTLIGHTS[room_code] = None
-                            await broadcast(room_code, {"type": "spotlight-update", "id": None})
+                                await victim.websocket.close(code=4403, reason="Removed by host")
+                            except Exception:
+                                pass
+                            if use_livekit:
+                                try:
+                                    from routes.livekit import remove_livekit_participant
+                                    await remove_livekit_participant(room_code, victim.client_id)
+                                except Exception as exc:
+                                    print(f"[meetly] failed to remove kicked LiveKit participant: {exc}")
+                            await broadcast(room_code, {"type": "peer-left", "id": victim.client_id})
+                            if SPOTLIGHTS.get(room_code) == victim.client_id:
+                                SPOTLIGHTS[room_code] = None
+                                await broadcast(room_code, {"type": "spotlight-update", "id": None})
                         await broadcast_peer_count(room_code)
 
             elif mtype == "make-host":
@@ -797,12 +1021,15 @@ async def websocket_endpoint(
                     continue
                 target_member = room_members.get(target_id)
                 if target_member and not target_member.is_owner:
-                    target_member.is_owner = True
-                    await target_member.send({"type": "role-granted", "is_owner": True})
-                    # Tell everyone so host badges update
-                    await broadcast(room_code, {
-                        "type": "role-update", "id": target_id, "is_owner": True
-                    })
+                    target_identity = _member_identity(target_member)
+                    if target_identity:
+                        ROOM_HOSTS.setdefault(room_code, set()).add(target_identity)
+                    for promoted in _identity_members(room_code, target_identity):
+                        promoted.is_owner = True
+                        await promoted.send({"type": "role-granted", "is_owner": True})
+                        await broadcast(room_code, {
+                            "type": "role-update", "id": promoted.client_id, "is_owner": True
+                        }, exclude=promoted.client_id)
 
             elif mtype == "demote-host":
                 # Only the original room owner can revoke host access; the owner is protected
@@ -813,11 +1040,15 @@ async def websocket_endpoint(
                     continue
                 target_member = room_members.get(target_id)
                 if target_member and target_member.is_owner and not target_member.is_original_owner:
-                    target_member.is_owner = False
-                    await target_member.send({"type": "role-revoked", "is_owner": False})
-                    await broadcast(room_code, {
-                        "type": "role-update", "id": target_id, "is_owner": False
-                    })
+                    target_identity = _member_identity(target_member)
+                    if target_identity:
+                        ROOM_HOSTS.get(room_code, set()).discard(target_identity)
+                    for demoted in _identity_members(room_code, target_identity):
+                        demoted.is_owner = False
+                        await demoted.send({"type": "role-revoked", "is_owner": False})
+                        await broadcast(room_code, {
+                            "type": "role-update", "id": demoted.client_id, "is_owner": False
+                        }, exclude=demoted.client_id)
 
             elif mtype == "mute-mic":
                 # Host force-mute toggle: mutes an audible participant, or
@@ -830,26 +1061,57 @@ async def websocket_endpoint(
                     continue
                 target_member = room_members.get(target_id)
                 if target_member and target_id != client_id and _can_host_act_on(member, target_member):
-                    if not target_member.host_muted:
-                        target_member.mic_on_before_force = target_member.mic_on
-                        target_member.host_muted = True
-                        target_member.mic_on = False
-                        await target_member.send({"type": "mic-force-off"})
-                        await broadcast(room_code, {
-                            "type": "peer-mic-state", "id": target_id, "on": False, "forced": True
-                        }, exclude=target_id)
+                    target_identity = _member_identity(target_member)
+                    affected = _identity_members(room_code, target_identity)
+                    forcing = not target_member.host_muted
+                    if forcing:
+                        forced_state = ROOM_FORCED.setdefault(room_code, {}).setdefault(target_identity, {})
+                        forced_state["mic_before"] = target_member.mic_on
+                        forced_state["mic"] = True
                     else:
-                        restored = bool(target_member.mic_on_before_force)
-                        target_member.host_muted = False
-                        target_member.mic_on = restored
-                        target_member.mic_on_before_force = None
-                        await target_member.send({"type": "mic-unmuted", "on": restored})
-                        await broadcast(room_code, {
-                            "type": "peer-mic-state", "id": target_id, "on": restored,
-                            # Explicitly clear the forced flag so every client's
-                            # "Allow microphone" toggle returns to "Mute".
-                            "forced": False,
-                        }, exclude=target_id)
+                        forced_state = ROOM_FORCED.get(room_code, {}).get(target_identity, {})
+                        forced_state.pop("mic", None)
+                        forced_state.pop("mic_before", None)
+                        if not forced_state:
+                            ROOM_FORCED.get(room_code, {}).pop(target_identity, None)
+                    for affected_member in affected:
+                        if forcing:
+                            if not affected_member.host_muted:
+                                affected_member.mic_on_before_force = affected_member.mic_on
+                            affected_member.host_muted = True
+                            affected_member.mic_on = False
+                            await affected_member.send({"type": "mic-force-off"})
+                            await broadcast(room_code, {
+                                "type": "peer-mic-state", "id": affected_member.client_id,
+                                "on": False, "forced": True,
+                            }, exclude=affected_member.client_id)
+                        else:
+                            restored = bool(affected_member.mic_on_before_force)
+                            affected_member.host_muted = False
+                            affected_member.mic_on = restored
+                            affected_member.mic_on_before_force = None
+                            await affected_member.send({"type": "mic-unmuted", "on": restored})
+                            await broadcast(room_code, {
+                                "type": "peer-mic-state", "id": affected_member.client_id,
+                                "on": restored, "forced": False,
+                            }, exclude=affected_member.client_id)
+                        if use_livekit:
+                            try:
+                                from routes.livekit import set_livekit_media_muted
+                                await set_livekit_media_muted(
+                                    room_code, affected_member.client_id,
+                                    mic_muted=not affected_member.mic_on,
+                                )
+                            except Exception as exc:
+                                print(f"[meetly] failed to enforce LiveKit microphone restriction: {exc}")
+                            try:
+                                from routes.livekit import set_livekit_publish_allowed
+                                await set_livekit_publish_allowed(
+                                    room_code, affected_member.client_id,
+                                    allowed=not _has_forced_media(room_code, target_identity),
+                                )
+                            except Exception as exc:
+                                print(f"[meetly] failed to update LiveKit publish permission: {exc}")
 
             elif mtype == "disable-cam":
                 # Host camera toggle, mirrored on the mute-mic semantics above.
@@ -860,25 +1122,57 @@ async def websocket_endpoint(
                     continue
                 target_member = room_members.get(target_id)
                 if target_member and target_id != client_id and _can_host_act_on(member, target_member):
-                    if not target_member.host_cam_off:
-                        target_member.cam_on_before_force = target_member.cam_on
-                        target_member.host_cam_off = True
-                        target_member.cam_on = False
-                        await target_member.send({"type": "cam-force-off"})
-                        await broadcast(room_code, {
-                            "type": "peer-cam-state", "id": target_id, "on": False, "forced": True
-                        }, exclude=target_id)
+                    target_identity = _member_identity(target_member)
+                    affected = _identity_members(room_code, target_identity)
+                    forcing = not target_member.host_cam_off
+                    if forcing:
+                        forced_state = ROOM_FORCED.setdefault(room_code, {}).setdefault(target_identity, {})
+                        forced_state["cam_before"] = target_member.cam_on
+                        forced_state["cam"] = True
                     else:
-                        restored = bool(target_member.cam_on_before_force)
-                        target_member.host_cam_off = False
-                        target_member.cam_on = restored
-                        target_member.cam_on_before_force = None
-                        await target_member.send({"type": "cam-unmuted", "on": restored})
-                        await broadcast(room_code, {
-                            "type": "peer-cam-state", "id": target_id, "on": restored,
-                            # See mute-mic: release must clear the forced state.
-                            "forced": False,
-                        }, exclude=target_id)
+                        forced_state = ROOM_FORCED.get(room_code, {}).get(target_identity, {})
+                        forced_state.pop("cam", None)
+                        forced_state.pop("cam_before", None)
+                        if not forced_state:
+                            ROOM_FORCED.get(room_code, {}).pop(target_identity, None)
+                    for affected_member in affected:
+                        if forcing:
+                            if not affected_member.host_cam_off:
+                                affected_member.cam_on_before_force = affected_member.cam_on
+                            affected_member.host_cam_off = True
+                            affected_member.cam_on = False
+                            await affected_member.send({"type": "cam-force-off"})
+                            await broadcast(room_code, {
+                                "type": "peer-cam-state", "id": affected_member.client_id,
+                                "on": False, "forced": True,
+                            }, exclude=affected_member.client_id)
+                        else:
+                            restored = bool(affected_member.cam_on_before_force)
+                            affected_member.host_cam_off = False
+                            affected_member.cam_on = restored
+                            affected_member.cam_on_before_force = None
+                            await affected_member.send({"type": "cam-unmuted", "on": restored})
+                            await broadcast(room_code, {
+                                "type": "peer-cam-state", "id": affected_member.client_id,
+                                "on": restored, "forced": False,
+                            }, exclude=affected_member.client_id)
+                        if use_livekit:
+                            try:
+                                from routes.livekit import set_livekit_media_muted
+                                await set_livekit_media_muted(
+                                    room_code, affected_member.client_id,
+                                    cam_muted=not affected_member.cam_on,
+                                )
+                            except Exception as exc:
+                                print(f"[meetly] failed to enforce LiveKit camera restriction: {exc}")
+                            try:
+                                from routes.livekit import set_livekit_publish_allowed
+                                await set_livekit_publish_allowed(
+                                    room_code, affected_member.client_id,
+                                    allowed=not _has_forced_media(room_code, target_identity),
+                                )
+                            except Exception as exc:
+                                print(f"[meetly] failed to update LiveKit publish permission: {exc}")
 
             elif mtype == "mic-state":
                 # A participant toggled their own mic; sync the icon on everyone's
@@ -906,6 +1200,31 @@ async def websocket_endpoint(
                     "type": "peer-cam-state", "id": client_id, "on": member.cam_on,
                     "forced": member.host_cam_off,
                 }, exclude=client_id)
+
+            elif mtype == "media-ready":
+                if not use_livekit:
+                    continue
+                identity = _member_identity(member)
+                try:
+                    from routes.livekit import set_livekit_publish_allowed, set_livekit_media_muted
+                    await set_livekit_publish_allowed(
+                        room_code, client_id, allowed=not _has_forced_media(room_code, identity)
+                    )
+                    if member.host_muted or member.host_cam_off:
+                        await set_livekit_media_muted(
+                            room_code, client_id,
+                            mic_muted=True if member.host_muted else None,
+                            cam_muted=True if member.host_cam_off else None,
+                        )
+                except Exception as exc:
+                    print(f"[meetly] failed to apply LiveKit media restrictions: {exc}")
+
+            elif mtype == "refresh-turn":
+                if use_livekit:
+                    continue
+                revoke_turn_ticket(member.turn_ticket)
+                member.turn_ticket = issue_turn_ticket(room_code)
+                await member.send({"type": "turn-ticket", "ticket": member.turn_ticket})
 
             elif mtype == "screen-share-state":
                 # P2P only: LiveKit publishes screen share as a separate SFU
@@ -969,6 +1288,7 @@ async def websocket_endpoint(
         if is_current_connection and ROOMS.get(room_code) is room_members and not room_members:
             ROOMS.pop(room_code, None)
             SPOTLIGHTS.pop(room_code, None)
+            _clear_room_state(room_code)
         elif is_current_connection and ROOMS.get(room_code) is room_members:
             # If the room's spotlighted member just left, clear it for everyone
             # rather than leaving a stale reference (this previously only
