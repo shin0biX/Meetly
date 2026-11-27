@@ -267,10 +267,12 @@
                         </div>
                     </div>
 
-                    <div style="padding-top: 0.75rem; border-top: 1px solid var(--border-subtle); display: flex; gap: 0.5rem;">
+                    <div style="padding-top: 0.75rem; border-top: 1px solid var(--border-subtle); display: flex; flex-wrap: wrap; gap: 0.5rem;">
                         <button class="join-btn btn btn-primary" style="flex: 1; padding: 0.5rem; font-size: 0.8125rem;" data-code="${escapeHtml(room.code)}">
                             Enter Meeting &rarr;
                         </button>
+                        <button class="clear-chat-btn btn btn-outline" style="padding: 0.5rem; font-size: 0.75rem;" data-code="${escapeHtml(room.code)}">Clear Chat</button>
+                        <button class="delete-room-btn btn btn-danger" style="padding: 0.5rem; font-size: 0.75rem;" data-code="${escapeHtml(room.code)}">Delete</button>
                     </div>
                 `;
                 grid.appendChild(card);
@@ -278,6 +280,31 @@
 
             grid.querySelectorAll('.join-btn').forEach(btn => {
                 btn.addEventListener('click', () => goToRoom(btn.dataset.code));
+            });
+
+            grid.querySelectorAll('.clear-chat-btn').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    if (!confirm('Permanently clear all chat history in this room?')) return;
+                    try {
+                        await apiFetch(`/rooms/${encodeURIComponent(btn.dataset.code)}/messages`, { method: 'DELETE' });
+                        showToast('Chat history cleared', 'success');
+                    } catch (err) {
+                        showToast(err.message, 'error');
+                    }
+                });
+            });
+
+            grid.querySelectorAll('.delete-room-btn').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    if (!confirm('Permanently delete this room and all of its chat history?')) return;
+                    try {
+                        await apiFetch(`/rooms/${encodeURIComponent(btn.dataset.code)}`, { method: 'DELETE' });
+                        showToast('Room deleted', 'success');
+                        loadRooms();
+                    } catch (err) {
+                        showToast(err.message, 'error');
+                    }
+                });
             });
 
             grid.querySelectorAll('.copy-link-btn').forEach(btn => {

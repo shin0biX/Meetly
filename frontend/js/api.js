@@ -26,6 +26,14 @@ const API = {
     setUser(u) { localStorage.setItem('meetly_user', JSON.stringify(u)); },
 };
 
+// Logout/session revocation in one tab must not leave another tab silently
+// continuing as a guest under the former account name.
+window.addEventListener('storage', (event) => {
+    if (event.key === 'meetly_token' && !event.newValue && !API.getToken()) {
+        window.location.href = '/index.html';
+    }
+});
+
 async function apiFetch(endpoint, options = {}) {
     const requestOptions = { ...options };
     const callerHeaders = { ...(options.headers || {}) };

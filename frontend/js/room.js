@@ -125,6 +125,8 @@
         mediaPublishing: false,
         wsGeneration: 0,
         lkConnectionGeneration: 0,
+        mediaReadyAck: null,
+        lkTokenRefreshTimer: null,
         lkRoom: null,
         lkConnected: false,
         lkIdentity: null,
@@ -139,6 +141,7 @@
         peerMicOn: new Map(), // remoteId -> mic on (bool)
         peerCamOn: new Map(), // remoteId -> cam on (bool)
         peerScreenSharing: new Map(), // remoteId -> P2P screen share on (bool)
+        remoteAudioTracks: new Map(), // LiveKit remoteId -> audio Track
         // Ids the server has announced as left. Signaling that is already in
         // flight when a peer leaves (a late offer) would otherwise recreate its
         // PeerConnection, putting someone who has gone back in the count until
@@ -493,6 +496,17 @@
         if (fallback) fallback.style.display = visible ? 'none' : 'flex';
     }
 
+    function setRemoteAudioEnabled(id, enabled) {
+        const tile = document.getElementById('tile-' + id);
+        const audio = tile?.querySelector('audio');
+        if (audio) audio.muted = !enabled;
+        const track = state.remoteAudioTracks.get(id);
+        if (track) {
+            if (enabled && typeof track.unmute === 'function') track.unmute().catch(() => {});
+            if (!enabled && typeof track.mute === 'function') track.mute().catch(() => {});
+        }
+    }
+
     function setTileMicState(id, micOn) {
         const tile = document.getElementById('tile-' + id);
         if (!tile) return;
@@ -728,6 +742,7 @@
                 }
                 if (audio.srcObject !== event.streams[0]) {
                     audio.srcObject = event.streams[0];
+                    audio.muted = state.peerMicOn.get(remoteId) === false;
                     playMediaWithRecovery(audio);
                 }
                 setupAudioAnalyser(event.streams[0], remoteId);
@@ -780,6 +795,8 @@
         state.peerMicOn.delete(remoteId);
         state.peerCamOn.delete(remoteId);
         state.peerScreenSharing.delete(remoteId);
+        state.remoteAudioTracks.get(remoteId)?.detach?.();
+        state.remoteAudioTracks.delete(remoteId);
         state.peerRoles.delete(remoteId);
         state.peerHands.delete(remoteId);
         state.peerForceMuted.delete(remoteId);
@@ -805,6 +822,8 @@
         state.peerMicOn.clear();
         state.peerCamOn.clear();
         state.peerScreenSharing.clear();
+        state.remoteAudioTracks.forEach(track => track.detach?.());
+        state.remoteAudioTracks.clear();
         state.peerRoles.clear();
         state.peerHands.clear();
         state.peerForceMuted.clear();
@@ -870,6 +889,7 @@
     }
 
     async function connectLiveKit(generation = state.wsGeneration) {
+        if (state.lkTokenRefreshTimer) clearTimeout(state.lkTokenRefreshTimer);
         const lkGeneration = ++state.lkConnectionGeneration;
         const isCurrent = () => generation === state.wsGeneration && lkGeneration === state.lkConnectionGeneration;
         if (!isCurrent() || state.mediaMode !== 'livekit' || !meetingTicket) return;
@@ -994,13 +1014,44 @@
         state.lkConnected = true;
         state.lkIdentity = state.myId;
         state.lkReconnectAttempts = 0;
-        send({ type: 'media-ready' });
+        // Wait until the server has applied persistent host restrictions to
+        // this SFU identity. Publishing before this acknowledgement creates a
+        // privacy window for force-muted/camera-off participants.
+        try {
+            await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => {
+                    if (state.mediaReadyAck?.generation === generation) state.mediaReadyAck = null;
+                    reject(new Error('Media restriction acknowledgement timed out'));
+                }, 5000);
+                state.mediaReadyAck = {
+                    generation,
+                    resolve: () => { clearTimeout(timer); resolve(); },
+                    reject: (err) => { clearTimeout(timer); reject(err); },
+                };
+                if (!send({ type: 'media-ready' })) {
+                    clearTimeout(timer);
+                    state.mediaReadyAck = null;
+                    reject(new Error('Could not initialize media restrictions'));
+                }
+            });
+        } catch (err) {
+            stream?.getTracks().forEach(t => t.stop());
+            state.suppressLiveKitDisconnect = true;
+            await lkRoom.disconnect().catch(() => {});
+            if (state.lkRoom === lkRoom) {
+                state.lkRoom = null;
+                state.lkConnected = false;
+            }
+            state.suppressLiveKitDisconnect = false;
+            throw err;
+        }
 
         if (!stream) {
             showToast('Camera/microphone unavailable — joined without media', 'error', 4000);
             await setMicState(false, false);
             await setCamState(false, false);
             setMediaReady(true);
+            scheduleLiveKitTokenRefresh(generation);
             updateGridLayout();
             return;
         }
@@ -1086,6 +1137,7 @@
             send({ type: 'mic-state', on: false });
         }
         setMediaReady(true);
+        scheduleLiveKitTokenRefresh(generation);
         updatePeopleList();
         updateGridLayout();
     }
@@ -1181,7 +1233,11 @@
             updateGridLayout();
         } else if (track.kind === LivekitClient.Track.Kind.Audio) {
             // Audio has no tile UI; attach to an off-screen element so it plays.
+            state.remoteAudioTracks.set(baseId, track);
             track.attach();
+            if (state.peerMicOn.get(baseId) === false && typeof track.mute === 'function') {
+                track.mute().catch(() => {});
+            }
         }
     }
 
@@ -1189,6 +1245,9 @@
         const isScreen = publication.source === LivekitClient.Track.Source.ScreenShare;
         const tileId = isScreen ? `${participant.identity}-screen` : participant.identity;
         track.detach();
+        if (track.kind === LivekitClient.Track.Kind.Audio) {
+            state.remoteAudioTracks.delete(participant.identity);
+        }
         if (isScreen) {
             if (state.localPinId === tileId) state.localPinId = null;
             removeTile(tileId);
@@ -1199,6 +1258,7 @@
     }
 
     function disconnectLiveKit() {
+        if (state.lkTokenRefreshTimer) clearTimeout(state.lkTokenRefreshTimer);
         if (state.lkRoom) {
             const room = state.lkRoom;
             state.lkRoom = null;
@@ -1251,8 +1311,8 @@
                 // Every backend RoomMember starts with fresh connection-scoped
                 // flags. Restore the authoritative roster values (including
                 // persistent host restrictions) instead of leaving stale UI.
-                state.micOn = data.mic_on !== false;
-                state.camOn = data.cam_on !== false;
+                state.micOn = data.host_muted ? false : state.micOn;
+                state.camOn = data.host_cam_off ? false : state.camOn;
                 state.selfForceMuted = !!data.host_muted;
                 state.selfCamForcedOff = !!data.host_cam_off;
                 renderMicControls(state.micOn);
@@ -1342,6 +1402,14 @@
                 updateChatTargetOptions();
                 updateGridLayout();
                 updatePeopleList();
+                break;
+
+            case 'media-ready-ack':
+                if (state.mediaReadyAck?.generation === generation) {
+                    const ack = state.mediaReadyAck;
+                    state.mediaReadyAck = null;
+                    ack.resolve();
+                }
                 break;
 
             case 'turn-ticket':
@@ -1524,6 +1592,7 @@
                 // value made every client keep offering "Allow microphone".
                 state.peerForceMuted.set(data.id, !!data.forced);
                 setTileMicState(data.id, !!data.on);
+                setRemoteAudioEnabled(data.id, !!data.on);
                 updatePeopleList();
                 break;
 
@@ -2009,6 +2078,28 @@
     }
 
     // Controls Logic
+    function scheduleLiveKitTokenRefresh(generation) {
+        if (state.lkTokenRefreshTimer) clearTimeout(state.lkTokenRefreshTimer);
+        // Media JWTs live 15 minutes. Rotate before expiry so a saved token's
+        // useful lifetime stays short even though the meeting ticket lasts hours.
+        state.lkTokenRefreshTimer = setTimeout(() => {
+            if (generation !== state.wsGeneration || !state.lkConnected || state.intentionalLeave) return;
+            if (state.isScreenSharing) {
+                state.isScreenSharing = false;
+                state.screenStream?.getTracks().forEach(t => t.stop());
+                state.screenStream = null;
+                const screenBtn = document.getElementById('screen-btn');
+                if (screenBtn) screenBtn.className = 'dock-btn';
+                removeTile('me-screen');
+                showToast('Screen sharing stopped for media token renewal', 'info', 3000);
+            }
+            startLiveKitConnection(generation).catch(err => {
+                console.error('LiveKit token renewal failed:', err);
+                showToast('Media session could not be renewed', 'error', 4000);
+            });
+        }, 13 * 60 * 1000);
+    }
+
     function startLiveKitConnection(generation) {
         state.mediaPublishing = true;
         setMediaControlsReady(false);
@@ -2402,6 +2493,12 @@
         socket.onclose = (event) => {
             if (state.intentionalLeave) return;
 
+            if (event.code === 1013) {
+                setConnBadgeStatus('Server busy', 'error');
+                showToast('Too many active connections. Please try again shortly.', 'error', 5000);
+                return;
+            }
+
             // 4000 is an intentional server-side replacement of this tab's
             // stale connection (normally caused by a refresh/reconnect). Do
             // not reconnect the old socket or two tabs can fight indefinitely.
@@ -2411,6 +2508,14 @@
             }
 
             if (event.code >= 4400 && event.code < 4500) {
+                if (event.code === 4429) {
+                    setConnBadgeStatus('Room full', 'error');
+                    showToast('This room has reached its participant limit.', 'error', 5000);
+                    setTimeout(() => {
+                        window.location.href = API.getToken() ? '/dashboard.html' : '/index.html';
+                    }, 1200);
+                    return;
+                }
                 // 4404: the room itself is gone (deleted / bad code).
                 if (event.code === 4404) {
                     setConnBadgeStatus('Room not found', 'error');
