@@ -1,12 +1,14 @@
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker, declarative_base
 from pathlib import Path
+import os
 
 Base = declarative_base()
 
-# Store DB next to the backend (gitignored)
-DB_PATH = Path(__file__).resolve().parent / "meetly.db"
-DATABASE_URL = f"sqlite:///{DB_PATH}"
+# Store DB next to the backend (gitignored). Tests and tooling can point at an
+# isolated database without touching the developer's real Meetly data.
+DB_PATH = Path(os.environ.get("MEETLY_DB_PATH") or (Path(__file__).resolve().parent / "meetly.db"))
+DATABASE_URL = os.environ.get("MEETLY_DATABASE_URL") or f"sqlite:///{DB_PATH}"
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -32,6 +34,13 @@ def run_migrations():
     """Lightweight migrations for schema changes that `create_all` can't apply
     to existing tables. Additive columns and nullable-rebuilds live here."""
     insp = inspect(engine)
+    if "refresh_tokens" in insp.get_table_names():
+        refresh_cols = {c["name"] for c in insp.get_columns("refresh_tokens")}
+        if "session_id" not in refresh_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE refresh_tokens ADD COLUMN session_id VARCHAR"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_refresh_tokens_session_id ON refresh_tokens (session_id)"))
+            print("migration: added refresh_tokens.session_id")
     if "rooms" in insp.get_table_names():
         with engine.begin() as conn:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_rooms_owner_id ON rooms (owner_id)"))

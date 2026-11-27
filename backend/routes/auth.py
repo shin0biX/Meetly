@@ -12,7 +12,7 @@ from datetime import timedelta, datetime, timezone
 from jose import JWTError, jwt
 
 from database import get_db
-from models import User, RefreshToken
+from models import User, RefreshToken, UserSession
 from config import SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_MINUTES, REFRESH_TOKEN_EXPIRE_DAYS, MAX_SESSION_LIFETIME_DAYS
 import secrets
 import hashlib
@@ -89,11 +89,25 @@ class UserOut(BaseModel):
         from_attributes = True
 
 
-def create_access_token(username: str, user_id: int, token_version: int) -> str:
+def create_access_token(username: str, user_id: int, token_version: int, session_id: Optional[str] = None) -> str:
     encode = {"sub": username, "id": user_id, "ver": token_version}
+    if session_id:
+        encode["sid"] = session_id
     expires = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     encode.update({"exp": expires})
     return jwt.encode(encode, SECRET_KEY, algorithm=ALGORITHM)
+
+
+def _session_is_active(db: Session, session_id: Optional[str], user_id: int) -> bool:
+    if not session_id:
+        # Legacy access tokens issued before session-wide logout support remain
+        # valid until expiry; all newly issued tokens carry a sid.
+        return True
+    return db.query(UserSession).filter(
+        UserSession.id == session_id,
+        UserSession.user_id == user_id,
+        UserSession.revoked_at == None,
+    ).first() is not None
 
 
 def get_current_user(
@@ -114,6 +128,8 @@ def get_current_user(
     user = db.query(User).filter(User.id == user_id).first()
     if user is None or payload.get("ver") != user.token_version:
         raise credentials_exception
+    if not _session_is_active(db, payload.get("sid"), user.id):
+        raise credentials_exception
     return user
 
 
@@ -131,6 +147,8 @@ def get_optional_user(
             return None
         user = db.query(User).filter(User.id == user_id).first()
         if user is None or payload.get("ver") != user.token_version:
+            return None
+        if not _session_is_active(db, payload.get("sid"), user.id):
             return None
         return user
     except (JWTError, ValueError, TypeError):
@@ -204,7 +222,7 @@ def _hash_refresh_token(token: str) -> str:
 MAX_REFRESH_TOKENS_PER_SESSION = 20
 
 
-def create_refresh_token_for_user(user: User, db: Session, *, original_session_start=None, request: Request | None = None, commit: bool = True) -> str:
+def create_refresh_token_for_user(user: User, db: Session, *, original_session_start=None, request: Request | None = None, commit: bool = True, session_id: Optional[str] = None) -> str:
     now = datetime.now(timezone.utc)
     original = original_session_start or now
     if original.tzinfo is None:
@@ -213,6 +231,7 @@ def create_refresh_token_for_user(user: User, db: Session, *, original_session_s
     refresh = RefreshToken(
         user_id=user.id,
         token_hash=_hash_refresh_token(raw_token),
+        session_id=session_id,
         created_at=now,
         expires_at=now + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS),
         original_session_start=original,
@@ -258,9 +277,16 @@ def login(
     user = authenticate_user(db, form_data.username, form_data.password)
     if not user:
         raise HTTPException(status_code=401, detail="Incorrect username or password")
-    access_token = create_access_token(user.username, user.id, user.token_version)
     issued_version = user.token_version
-    refresh_token = create_refresh_token_for_user(user, db, request=request)
+    session_id = secrets.token_hex(16)
+    db.add(UserSession(id=session_id, user_id=user.id))
+    db.flush()
+    refresh_token = create_refresh_token_for_user(
+        user, db, request=request, session_id=session_id
+    )
+    access_token = create_access_token(
+        user.username, user.id, user.token_version, session_id=session_id
+    )
     # logout-all can commit between authenticate_user() and the refresh-token
     # insert. Re-check the version after the insert: if it changed, revoke the
     # just-created session instead of letting a concurrent login survive the
@@ -338,6 +364,17 @@ def refresh(payload: RefreshRequest, db: Annotated[Session, Depends(get_db)], re
     user = db.query(User).filter(User.id == stored.user_id).first()
     if not user:
         raise HTTPException(status_code=401, detail="Invalid refresh token")
+    session_id = stored.session_id
+    if session_id:
+        if not _session_is_active(db, session_id, user.id):
+            _revoke_refresh_family(db, user.id, session_start=session_start)
+            raise HTTPException(status_code=401, detail="Session has been revoked")
+    else:
+        # Upgrade a legacy refresh family to session-aware logout semantics.
+        session_id = secrets.token_hex(16)
+        db.add(UserSession(id=session_id, user_id=user.id))
+        db.flush()
+        stored.session_id = session_id
 
     # Claim the token atomically. Two concurrent refreshes used to both read
     # revoked=False, both mark it revoked, and both mint a valid replacement —
@@ -346,7 +383,7 @@ def refresh(payload: RefreshRequest, db: Annotated[Session, Depends(get_db)], re
     claimed = db.query(RefreshToken).filter(
         RefreshToken.id == stored.id,
         RefreshToken.revoked == False,
-    ).update({RefreshToken.revoked: True}, synchronize_session=False)
+    ).update({RefreshToken.revoked: True, RefreshToken.session_id: session_id}, synchronize_session=False)
     if claimed != 1:
         db.commit()
         _revoke_refresh_family(
@@ -357,9 +394,12 @@ def refresh(payload: RefreshRequest, db: Annotated[Session, Depends(get_db)], re
     # Insert the replacement in the same transaction as the claim. If this
     # commit fails, the old token is not silently burned without a successor.
     new_refresh = create_refresh_token_for_user(
-        user, db, original_session_start=session_start, request=request, commit=False
+        user, db, original_session_start=session_start, request=request,
+        commit=False, session_id=session_id,
     )
-    access_token = create_access_token(user.username, user.id, user.token_version)
+    access_token = create_access_token(
+        user.username, user.id, user.token_version, session_id=session_id
+    )
     db.commit()
     return {"access_token": access_token, "refresh_token": new_refresh, "token_type": "bearer", "username": user.username}
 
@@ -370,6 +410,12 @@ def logout(payload: RefreshRequest, db: Annotated[Session, Depends(get_db)]):
     if not stored:
         raise HTTPException(status_code=400, detail="Invalid refresh token")
     session_start = stored.original_session_start.replace(tzinfo=timezone.utc) if stored.original_session_start.tzinfo is None else stored.original_session_start
+    if stored.session_id:
+        db.query(UserSession).filter(
+            UserSession.id == stored.session_id,
+            UserSession.user_id == stored.user_id,
+            UserSession.revoked_at == None,
+        ).update({UserSession.revoked_at: datetime.now(timezone.utc)}, synchronize_session=False)
     # Revoke the whole login session, not just the row we read. A concurrent
     # /auth/refresh may already have rotated this token; revoking only the old
     # row left the child refresh token active after a successful logout.
@@ -387,6 +433,10 @@ def logout_all(current_user: Annotated[User, Depends(get_current_user)], db: Ann
         synchronize_session=False,
     )
     db.query(RefreshToken).filter(RefreshToken.user_id == current_user.id, RefreshToken.revoked == False).update({RefreshToken.revoked: True}, synchronize_session=False)
+    db.query(UserSession).filter(
+        UserSession.user_id == current_user.id,
+        UserSession.revoked_at == None,
+    ).update({UserSession.revoked_at: datetime.now(timezone.utc)}, synchronize_session=False)
     db.commit()
     return {"detail": "All sessions have been invalidated"}
 

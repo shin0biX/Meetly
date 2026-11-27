@@ -18,6 +18,16 @@ try:
 except Exception:
     pass
 
+try:
+    _workers = int(os.environ.get("WEB_CONCURRENCY", "1"))
+except ValueError as exc:
+    raise RuntimeError("WEB_CONCURRENCY must be an integer") from exc
+if _workers > 1:
+    raise RuntimeError(
+        "Meetly presence/moderation state is in-memory; run a single worker "
+        "until a shared presence backend is configured."
+    )
+
 
 def _positive_int(name: str, default: int) -> int:
     try:
@@ -36,6 +46,9 @@ ACCESS_TOKEN_EXPIRE_MINUTES = _positive_int("MEETLY_ACCESS_TOKEN_EXPIRE_MINUTES"
 REFRESH_TOKEN_EXPIRE_DAYS = _positive_int("MEETLY_REFRESH_TOKEN_EXPIRE_DAYS", 30)
 MAX_SESSION_LIFETIME_DAYS = _positive_int("MEETLY_MAX_SESSION_LIFETIME_DAYS", 60)
 GUEST_TOKEN_EXPIRE_HOURS = _positive_int("MEETLY_GUEST_TOKEN_EXPIRE_HOURS", 24)
+MAX_ROOM_MEMBERS = _positive_int("MEETLY_MAX_ROOM_MEMBERS", 50)
+MAX_ROOMS_PER_USER = _positive_int("MEETLY_MAX_ROOMS_PER_USER", 100)
+MAX_CHAT_MESSAGES_PER_ROOM = _positive_int("MEETLY_MAX_CHAT_MESSAGES_PER_ROOM", 20000)
 
 
 def _load_secret() -> str:

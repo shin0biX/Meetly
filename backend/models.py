@@ -23,11 +23,33 @@ class User(Base):
     messages = relationship("ChatMessage", back_populates="user", foreign_keys="ChatMessage.user_id")
 
 
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+    id = Column(String(36), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    revoked_at = Column(DateTime, nullable=True)
+
+
+class LiveKitRevocation(Base):
+    __tablename__ = "livekit_revocations"
+    __table_args__ = (
+        Index("ix_livekit_revocations_room_identity", "room_code", "identity", unique=True),
+    )
+    id = Column(Integer, primary_key=True)
+    room_code = Column(String(64), nullable=False)
+    identity = Column(String(64), nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(Text, nullable=True)
+
+
 class RefreshToken(Base):
     __tablename__ = "refresh_tokens"
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    session_id = Column(String(36), ForeignKey("user_sessions.id"), nullable=True, index=True)
     created_at = Column(DateTime, nullable=False, default=utcnow)
     expires_at = Column(DateTime, nullable=False)
     revoked = Column(Boolean, nullable=False, default=False)
