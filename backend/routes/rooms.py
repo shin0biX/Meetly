@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing import Annotated, Optional
 from collections import defaultdict, deque
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 
 from database import get_db
 from models import User, Room, ChatMessage
@@ -90,7 +91,13 @@ def create_room(
     # Rooms are private by default
     room = Room(code=code, name=name[:60], owner_id=user.id, is_public=False)
     db.add(room)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Another request can claim the same custom code between our lookup
+        # and insert. Return the same client error instead of a 500.
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Room code already in use")
     db.refresh(room)
     return RoomOut(
         id=room.id,
@@ -189,61 +196,72 @@ def room_messages(
     # authoritative WebSocket roster. This also prevents an old guest token or
     # a logged-in user who never joined from reading private chat history.
     from routes.realtime import ROOMS
-    active_members = ROOMS.get(code, {})
+    # Snapshot the roster: this synchronous endpoint runs in a threadpool
+    # while WebSocket tasks mutate the dictionary on the event-loop thread.
+    active_members = list(ROOMS.get(code, {}).copy().values())
     if user is not None:
-        is_active_member = any(m.user_id == user.id for m in active_members.values())
+        is_active_member = any(not m.dead and m.user_id == user.id for m in active_members)
     else:
-        is_active_member = any(m.guest_id == verified_guest_id for m in active_members.values())
+        is_active_member = any(not m.dead and m.guest_id == verified_guest_id for m in active_members)
     if not is_active_member:
         raise HTTPException(status_code=403, detail="Active meeting membership required")
 
-    # Over-fetch a bit since private messages the viewer can't see get
-    # dropped below, and we still want up to `limit` visible messages.
-    fetch_limit = limit * 3
-    messages = (
-        db.query(ChatMessage)
-        .outerjoin(User, ChatMessage.user_id == User.id)
-        .filter(ChatMessage.room_id == room.id)
-        .order_by(ChatMessage.created_at.desc())
-        .limit(fetch_limit)
-        .all()
-    )
-    # Walk newest-first so an early stop keeps the most recent visible
-    # messages (not the oldest ones in the fetched batch); reverse at the end
-    # for chronological display order.
+    # Walk newest-first until we have `limit` messages the viewer may see.
+    # A fixed limit*3 over-fetch was not enough: if the newest rows were DMs
+    # between other members, a participant could get an empty history even
+    # though older public messages existed. Keyset pagination keeps scanning
+    # without loading the whole room into memory.
+    fetch_limit = max(limit * 3, 50)
+    cursor_id: Optional[int] = None
     result = []
-    for m in messages:
-        if m.is_private:
-            visible = False
-            if user is not None:
-                if m.user_id == user.id or m.recipient_user_id == user.id:
-                    visible = True
-            if not visible and verified_guest_id:
-                if verified_guest_id in (m.sender_guest_id, m.recipient_guest_id):
-                    visible = True
-            if not visible:
-                continue
-
-        # created_at is stored as naive UTC in SQLite; mark it timezone-aware so
-        # the frontend's new Date(...) converts it to the viewer's local time
-        # instead of misreading UTC as local time (the old chat-time bug).
-        ts = m.created_at
-        if ts is not None and ts.tzinfo is None:
-            ts = ts.replace(tzinfo=timezone.utc)
-        result.append(
-            MessageOut(
-                id=m.id,
-                text=m.text,
-                username=m.sender_name or (m.user.username if m.user else "Guest"),
-                created_at=ts,
-                is_private=bool(m.is_private),
-                to_name=m.recipient_name if m.is_private else None,
-                is_self=(
-                    (user is not None and m.user_id == user.id)
-                    or (user is None and verified_guest_id is not None and m.sender_guest_id == verified_guest_id)
-                ),
-            )
+    while len(result) < limit:
+        query = (
+            db.query(ChatMessage)
+            .outerjoin(User, ChatMessage.user_id == User.id)
+            .filter(ChatMessage.room_id == room.id)
         )
-        if len(result) >= limit:
+        if cursor_id is not None:
+            query = query.filter(ChatMessage.id < cursor_id)
+        messages = query.order_by(ChatMessage.id.desc()).limit(fetch_limit).all()
+        if not messages:
+            break
+
+        for m in messages:
+            if m.is_private:
+                visible = False
+                if user is not None:
+                    if m.user_id == user.id or m.recipient_user_id == user.id:
+                        visible = True
+                if not visible and verified_guest_id:
+                    if verified_guest_id in (m.sender_guest_id, m.recipient_guest_id):
+                        visible = True
+                if not visible:
+                    continue
+
+            # created_at is stored as naive UTC in SQLite; mark it timezone-aware so
+            # the frontend's new Date(...) converts it to the viewer's local time
+            # instead of misreading UTC as local time (the old chat-time bug).
+            ts = m.created_at
+            if ts is not None and ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            result.append(
+                MessageOut(
+                    id=m.id,
+                    text=m.text,
+                    username=m.sender_name or (m.user.username if m.user else "Guest"),
+                    created_at=ts,
+                    is_private=bool(m.is_private),
+                    to_name=m.recipient_name if m.is_private else None,
+                    is_self=(
+                        (user is not None and m.user_id == user.id)
+                        or (user is None and verified_guest_id is not None and m.sender_guest_id == verified_guest_id)
+                    ),
+                )
+            )
+            if len(result) >= limit:
+                break
+
+        cursor_id = messages[-1].id
+        if len(messages) < fetch_limit:
             break
     return list(reversed(result))
