@@ -6,6 +6,7 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Annotated, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import or_
 from passlib.context import CryptContext
 from datetime import timedelta, datetime, timezone
 from jose import JWTError, jwt
@@ -25,12 +26,15 @@ oauth2_bearer_optional = OAuth2PasswordBearer(tokenUrl="auth/token", auto_error=
 
 # ---------- In-memory rate limiter (IP-based sliding window) ----------
 _rate_store: dict[str, list[float]] = defaultdict(list)
+_last_rate_cleanup = 0.0
 RATE_LIMIT_WINDOW = 60  # seconds
 RATE_LIMIT_MAX_REQUESTS = 15  # max attempts per window
+MAX_RATE_STORE_KEYS = 10000
 
 
 def _rate_limit_check(request: Request) -> None:
     """Raise 429 if the client IP has exceeded the rate limit."""
+    global _last_rate_cleanup
     client_ip = request.client.host if request.client else "unknown"
     now = time.time()
     window_start = now - RATE_LIMIT_WINDOW
@@ -39,9 +43,14 @@ def _rate_limit_check(request: Request) -> None:
     # doesn't grow without bound from one-off scanners.
     timestamps = _rate_store[client_ip]
     _rate_store[client_ip] = [t for t in timestamps if t > window_start]
-    if len(_rate_store) > 4096:
+    if len(_rate_store) > 4096 and now - _last_rate_cleanup >= RATE_LIMIT_WINDOW:
+        _last_rate_cleanup = now
         for ip in [ip for ip, ts in _rate_store.items() if not ts or ts[-1] <= window_start]:
             _rate_store.pop(ip, None)
+    if len(_rate_store) >= MAX_RATE_STORE_KEYS:
+        # Active-IP floods must not grow memory without bound. Evict the
+        # oldest insertion; the limiter is intentionally best-effort in-memory.
+        _rate_store.pop(next(iter(_rate_store)), None)
 
     if len(_rate_store[client_ip]) >= RATE_LIMIT_MAX_REQUESTS:
         raise HTTPException(
@@ -192,6 +201,9 @@ def _hash_refresh_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+MAX_REFRESH_TOKENS_PER_SESSION = 20
+
+
 def create_refresh_token_for_user(user: User, db: Session, *, original_session_start=None, request: Request | None = None, commit: bool = True) -> str:
     now = datetime.now(timezone.utc)
     original = original_session_start or now
@@ -208,7 +220,25 @@ def create_refresh_token_for_user(user: User, db: Session, *, original_session_s
         user_agent=(request.headers.get("user-agent")[:500] if request and request.headers.get("user-agent") else None),
         ip_address=(request.client.host if request and request.client else None),
     )
+    # Bound churn within one logical login session as well as pruning old
+    # rows. Sequential refreshes should not create thousands of permanent
+    # rows during the retention window.
+    old_ids = [
+        row[0] for row in db.query(RefreshToken.id).filter(
+            RefreshToken.user_id == user.id,
+            RefreshToken.original_session_start == original,
+        ).order_by(RefreshToken.id.desc()).offset(MAX_REFRESH_TOKENS_PER_SESSION - 1).all()
+    ]
+    if old_ids:
+        db.query(RefreshToken).filter(RefreshToken.id.in_(old_ids)).delete(synchronize_session=False)
     db.add(refresh)
+    # Retain revoked/expired rows for a replay-detection window, then prune
+    # them so frequent logins/refreshes cannot grow the table forever.
+    db.query(RefreshToken).filter(
+        RefreshToken.user_id == user.id,
+        or_(RefreshToken.revoked == True, RefreshToken.expires_at < now),
+        RefreshToken.created_at < now - timedelta(days=30),
+    ).delete(synchronize_session=False)
     if commit:
         db.commit()
     return raw_token
@@ -349,7 +379,13 @@ def logout(payload: RefreshRequest, db: Annotated[Session, Depends(get_db)]):
 
 @router.post("/logout-all")
 def logout_all(current_user: Annotated[User, Depends(get_current_user)], db: Annotated[Session, Depends(get_db)]):
-    current_user.token_version += 1
+    # Atomic SQL increment: two concurrent logout-all calls used to load the
+    # same version and both write the same value, allowing a login minted
+    # between them to keep a still-valid access token.
+    db.query(User).filter(User.id == current_user.id).update(
+        {User.token_version: User.token_version + 1},
+        synchronize_session=False,
+    )
     db.query(RefreshToken).filter(RefreshToken.user_id == current_user.id, RefreshToken.revoked == False).update({RefreshToken.revoked: True}, synchronize_session=False)
     db.commit()
     return {"detail": "All sessions have been invalidated"}

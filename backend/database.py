@@ -32,6 +32,9 @@ def run_migrations():
     """Lightweight migrations for schema changes that `create_all` can't apply
     to existing tables. Additive columns and nullable-rebuilds live here."""
     insp = inspect(engine)
+    if "rooms" in insp.get_table_names():
+        with engine.begin() as conn:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_rooms_owner_id ON rooms (owner_id)"))
     # User token version is additive and invalidates all existing JWTs when bumped.
     if "users" in insp.get_table_names():
         user_cols = {c["name"] for c in insp.get_columns("users")}
@@ -104,6 +107,10 @@ def run_migrations():
         if "recipient_guest_id" not in cols4:
             conn.execute(text("ALTER TABLE chat_messages ADD COLUMN recipient_guest_id VARCHAR"))
             print("migration: added chat_messages.recipient_guest_id")
+
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_room_id_id ON chat_messages (room_id, id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_sender_guest_id ON chat_messages (sender_guest_id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_recipient_guest_id ON chat_messages (recipient_guest_id)"))
 
 
 def get_db():

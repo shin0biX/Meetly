@@ -33,6 +33,9 @@ app = FastAPI(title="Meetly — Live Video Call & Chat")
 class NoCacheMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         response: Response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         path = request.url.path
         # Apply to HTML and frontend JS; let other assets (images) cache normally.
         if path.endswith(".html") or path.startswith("/js/"):

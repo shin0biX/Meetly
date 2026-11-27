@@ -40,7 +40,19 @@ CF_TURN_KEY_ID = os.environ.get("CF_TURN_KEY_ID", "").strip()
 CF_TURN_API_TOKEN = os.environ.get("CF_TURN_API_TOKEN", "").strip()
 CF_TURN_ENDPOINT = os.environ.get("CF_TURN_ENDPOINT", "").strip() or \
     "https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers"
-CF_TURN_TTL = int(os.environ.get("CF_TURN_TTL", "86400"))
+
+
+def _parse_cf_ttl(value: str) -> int:
+    try:
+        ttl = int(value)
+    except ValueError as exc:
+        raise RuntimeError("CF_TURN_TTL must be a positive integer") from exc
+    if ttl <= 0:
+        raise RuntimeError("CF_TURN_TTL must be a positive integer")
+    return ttl
+
+
+CF_TURN_TTL = _parse_cf_ttl(os.environ.get("CF_TURN_TTL", "86400"))
 
 
 class TurnCredentials(BaseModel):
@@ -71,24 +83,24 @@ def _load_env() -> None:
     try:
         from dotenv import load_dotenv
         load_dotenv()
-        TURN_SECRET = os.environ.get("TURN_SECRET", "").strip()
-        TURN_REALM = os.environ.get("TURN_REALM", "").strip()
-        TURN_URLS = [u.strip() for u in os.environ.get("TURN_URLS", "").split(",") if u.strip()]
-        TURN_STATIC_AUTH_SECRET = os.environ.get("TURN_STATIC_AUTH_SECRET", "").strip()
-        TURN_USERNAME = os.environ.get("TURN_USERNAME", "").strip()
-        TURN_PASSWORD = os.environ.get("TURN_PASSWORD", "").strip()
-        CF_TURN_KEY_ID = os.environ.get("CF_TURN_KEY_ID", "").strip()
-        CF_TURN_API_TOKEN = os.environ.get("CF_TURN_API_TOKEN", "").strip()
-        CF_TURN_ENDPOINT = os.environ.get("CF_TURN_ENDPOINT", "").strip() or \
-            "https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers"
-        CF_TURN_TTL = int(os.environ.get("CF_TURN_TTL", "86400"))
     except Exception:
         pass
+    TURN_SECRET = os.environ.get("TURN_SECRET", "").strip()
+    TURN_REALM = os.environ.get("TURN_REALM", "").strip()
+    TURN_URLS = [u.strip() for u in os.environ.get("TURN_URLS", "").split(",") if u.strip()]
+    TURN_STATIC_AUTH_SECRET = os.environ.get("TURN_STATIC_AUTH_SECRET", "").strip()
+    TURN_USERNAME = os.environ.get("TURN_USERNAME", "").strip()
+    TURN_PASSWORD = os.environ.get("TURN_PASSWORD", "").strip()
+    CF_TURN_KEY_ID = os.environ.get("CF_TURN_KEY_ID", "").strip()
+    CF_TURN_API_TOKEN = os.environ.get("CF_TURN_API_TOKEN", "").strip()
+    CF_TURN_ENDPOINT = os.environ.get("CF_TURN_ENDPOINT", "").strip() or \
+        "https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers"
+    CF_TURN_TTL = _parse_cf_ttl(os.environ.get("CF_TURN_TTL", "86400"))
 
 
 # Cloudflare credential cache: one set of ICE servers shared by all clients
 # until shortly before expiry (regenerating per participant would be wasteful).
-_cf_cache: dict = {"expires": 0.0, "ice": None}
+_cf_cache: dict = {"expires": 0.0, "credential_expires": 0.0, "ice": None}
 _cf_lock = Lock()
 
 
@@ -187,11 +199,14 @@ def get_turn_credentials(
                 ice = _cf_generate_credentials()
                 if ice is not None:
                     _cf_cache["ice"] = ice
-                    # Regenerate 5 minutes before Cloudflare's TTL ends.
-                    _cf_cache["expires"] = now + CF_TURN_TTL - 300
+                    _cf_cache["credential_expires"] = now + CF_TURN_TTL
+                    # Refresh shortly before expiry without making short TTLs
+                    # (<=300s) regenerate on every consecutive request.
+                    margin = min(300, max(30, CF_TURN_TTL // 5))
+                    _cf_cache["expires"] = now + CF_TURN_TTL - margin
         if ice is None:
             raise HTTPException(status_code=502, detail="TURN provider unavailable")
-        expires = datetime.now(timezone.utc).timestamp() + CF_TURN_TTL
+        expires = _cf_cache["credential_expires"]
         return TurnCredentials(
             url=ice["urls"][0],
             urls=ice["urls"],
