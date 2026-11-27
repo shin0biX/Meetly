@@ -1,9 +1,19 @@
 from pathlib import Path
+import sys
+
 from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
+
+# The backend modules import each other as top-level modules ("from database
+# import ..."). Make that work no matter where uvicorn is launched from, so the
+# documented `uvicorn backend.main:app` command (run from the repo root) works
+# instead of dying with ModuleNotFoundError: No module named 'models'.
+BACKEND_DIR = Path(__file__).resolve().parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
 
 import models
 from database import engine, run_migrations
