@@ -167,6 +167,7 @@
         }
 
         let allRooms = [];
+        let creatingRoom = false;
         // Guards against out-of-order renders: renderRooms() awaits a peer
         // count per room, so rapid typing in the filter could let an older,
         // slower render overwrite a newer one.
@@ -355,6 +356,10 @@
         document.getElementById('cancel-modal-btn').addEventListener('click', closeModal);
 
         document.getElementById('submit-custom-room').addEventListener('click', async () => {
+            if (creatingRoom) return;
+            creatingRoom = true;
+            const submitBtn = document.getElementById('submit-custom-room');
+            submitBtn.disabled = true;
             modalError.style.display = 'none';
             const name = document.getElementById('modal-room-name').value.trim();
             const code = document.getElementById('modal-room-code').value.trim().toLowerCase();
@@ -369,6 +374,8 @@
             } catch (err) {
                 modalError.textContent = err.message;
                 modalError.style.display = 'flex';
+                creatingRoom = false;
+                submitBtn.disabled = false;
             }
         });
 
