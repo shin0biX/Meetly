@@ -5,6 +5,7 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel, EmailStr, Field
 from typing import Annotated, Optional
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from passlib.context import CryptContext
 from datetime import timedelta, datetime, timezone
 from jose import JWTError, jwt
@@ -139,19 +140,34 @@ def register(
 ):
     _rate_limit_check(http_request)
 
-    if db.query(User).filter(User.username == request.username).first():
+    # Normalize BEFORE the uniqueness checks and the insert. The checks used to
+    # run against the raw input while the row was stored stripped, so
+    # "  alice  " passed the duplicate check and then blew up on the unique
+    # constraint (500), and a whitespace-only name was stored as "".
+    username = request.username.strip()
+    email = str(request.email).strip()
+    full_name = request.full_name.strip()
+    if len(username) < 2:
+        raise HTTPException(status_code=400, detail="Username must be at least 2 characters")
+
+    if db.query(User).filter(User.username == username).first():
         raise HTTPException(status_code=400, detail="Username already taken")
-    if db.query(User).filter(User.email == request.email).first():
+    if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=400, detail="Email already registered")
 
     user = User(
-        username=request.username.strip(),
-        email=request.email,
-        full_name=request.full_name.strip(),
+        username=username,
+        email=email,
+        full_name=full_name,
         hashed_password=bcrypt_context.hash(request.password),
     )
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Lost a race with a concurrent registration for the same username/email.
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Username or email already registered")
     db.refresh(user)
     return user
 

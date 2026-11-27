@@ -155,7 +155,9 @@ def _room(room_code: str) -> Dict[str, RoomMember]:
 
 def get_room_member_count(room_code: str) -> int:
     """Return the number of connected members in a room."""
-    return len(_room(room_code))
+    # Read-only: use .get() so counting an idle room does not create an empty
+    # ROOMS entry that is never cleaned up.
+    return len(ROOMS.get(room_code, {}))
 
 
 async def broadcast(room_code: str, message: dict, exclude: Optional[str] = None) -> int:
@@ -183,21 +185,60 @@ async def reap_dead_members(room_code: str) -> None:
     try:
         room_members = _room(room_code)
         dead_ids = [cid for cid, m in list(room_members.items()) if m.dead]
+        owner_left = False
         for cid in dead_ids:
             dead_member = room_members.pop(cid, None)
             if dead_member is None:
                 continue
+            owner_left = owner_left or dead_member.is_original_owner
             revoke_turn_ticket(dead_member.turn_ticket)
             if SPOTLIGHTS.get(room_code) == cid:
                 SPOTLIGHTS[room_code] = None
+            if is_livekit_configured():
+                try:
+                    from routes.livekit import remove_livekit_participant
+                    await remove_livekit_participant(room_code, cid)
+                except Exception as exc:
+                    print(f"[meetly] failed to remove reaped LiveKit participant: {exc}")
             await broadcast(room_code, {"type": "peer-left", "id": cid}, exclude=cid)
         if dead_ids:
+            # Reaping bypasses the normal disconnect path in the endpoint, so
+            # the host hand-off has to happen here too: otherwise a creator
+            # whose socket was reaped by someone else's broadcast leaves the
+            # room with nobody allowed to manage host roles.
+            if owner_left and room_members:
+                await _promote_successor(room_code)
             await broadcast_peer_count(room_code)
         if not room_members:
             ROOMS.pop(room_code, None)
             SPOTLIGHTS.pop(room_code, None)
     finally:
         _REAPING.discard(room_code)
+
+
+async def _promote_successor(room_code: str) -> Optional[RoomMember]:
+    """Hand host rights to a remaining member after the creator disconnects.
+
+    The successor is promoted to host but deliberately NOT made the
+    "original owner": that flag belongs to room.owner_id alone and must be
+    restored to the creator if they reconnect. Granting it here let an
+    auto-promoted member demote or kick the actual creator after a reconnect.
+    """
+    members = _room(room_code)
+    if not members:
+        return None
+    successor = next((m for m in members.values() if m.is_owner), None) or next(iter(members.values()))
+    if successor.is_owner:
+        return successor
+    successor.is_owner = True
+    await successor.send({
+        "type": "role-granted", "is_owner": True,
+        "reason": "The room creator left. You are now the host.",
+    })
+    await broadcast(room_code, {
+        "type": "role-update", "id": successor.client_id, "is_owner": True
+    }, exclude=successor.client_id)
+    return successor
 
 
 async def broadcast_peer_count(room_code: str) -> None:
@@ -696,7 +737,10 @@ async def websocket_endpoint(
                         target_member.mic_on = True
                         await target_member.send({"type": "mic-unmuted"})
                         await broadcast(room_code, {
-                            "type": "peer-mic-state", "id": target_id, "on": True
+                            "type": "peer-mic-state", "id": target_id, "on": True,
+                            # Explicitly clear the forced flag so every client's
+                            # "Allow microphone" toggle returns to "Mute".
+                            "forced": False,
                         }, exclude=target_id)
 
             elif mtype == "disable-cam":
@@ -720,7 +764,9 @@ async def websocket_endpoint(
                         target_member.cam_on = True
                         await target_member.send({"type": "cam-unmuted"})
                         await broadcast(room_code, {
-                            "type": "peer-cam-state", "id": target_id, "on": True
+                            "type": "peer-cam-state", "id": target_id, "on": True,
+                            # See mute-mic: release must clear the forced state.
+                            "forced": False,
                         }, exclude=target_id)
 
             elif mtype == "mic-state":
@@ -807,17 +853,7 @@ async def websocket_endpoint(
             # Prefer an already-promoted host; otherwise the longest-present
             # remaining member (dict preserves join order).
             if was_original_owner:
-                new_owner = next((m for m in room_members.values() if m.is_owner), None) \
-                    or next(iter(room_members.values()))
-                new_owner.is_owner = True
-                new_owner.is_original_owner = True
-                await new_owner.send({
-                    "type": "role-granted", "is_owner": True,
-                    "reason": "The room creator left. You are now the host.",
-                })
-                await broadcast(room_code, {
-                    "type": "role-update", "id": new_owner.client_id, "is_owner": True
-                }, exclude=new_owner.client_id)
+                await _promote_successor(room_code)
 
             await broadcast(room_code, {"type": "peer-left", "id": client_id}, exclude=client_id)
             await broadcast_peer_count(room_code)
