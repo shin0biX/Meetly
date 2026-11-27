@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, Text
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, Text, Index
 from sqlalchemy.orm import relationship
 from datetime import datetime, timezone
 from database import Base
@@ -23,11 +23,33 @@ class User(Base):
     messages = relationship("ChatMessage", back_populates="user", foreign_keys="ChatMessage.user_id")
 
 
+class UserSession(Base):
+    __tablename__ = "user_sessions"
+    id = Column(String(36), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    revoked_at = Column(DateTime, nullable=True)
+
+
+class LiveKitRevocation(Base):
+    __tablename__ = "livekit_revocations"
+    __table_args__ = (
+        Index("ix_livekit_revocations_room_identity", "room_code", "identity", unique=True),
+    )
+    id = Column(Integer, primary_key=True)
+    room_code = Column(String(64), nullable=False)
+    identity = Column(String(64), nullable=False)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+    attempts = Column(Integer, nullable=False, default=0)
+    last_error = Column(Text, nullable=True)
+
+
 class RefreshToken(Base):
     __tablename__ = "refresh_tokens"
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     token_hash = Column(String(64), unique=True, nullable=False, index=True)
+    session_id = Column(String(36), ForeignKey("user_sessions.id"), nullable=True, index=True)
     created_at = Column(DateTime, nullable=False, default=utcnow)
     expires_at = Column(DateTime, nullable=False)
     revoked = Column(Boolean, nullable=False, default=False)
@@ -44,7 +66,7 @@ class Room(Base):
     code = Column(String, unique=True, nullable=False, index=True)
     name = Column(String, nullable=False)
     is_public = Column(Boolean, default=False)
-    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     created_at = Column(DateTime, default=utcnow)
 
     owner = relationship("User", back_populates="owned_rooms")
@@ -54,6 +76,7 @@ class Room(Base):
 
 class ChatMessage(Base):
     __tablename__ = "chat_messages"
+    __table_args__ = (Index("ix_chat_messages_room_id_id", "room_id", "id"),)
     id = Column(Integer, primary_key=True, index=True)
     room_id = Column(Integer, ForeignKey("rooms.id"), nullable=False)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True)  # Nullable for guests

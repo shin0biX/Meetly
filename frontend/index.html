@@ -4,8 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Meetly — Pure Video Communication</title>
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="stylesheet" href="/styles.css?v=4">
+    <link rel="stylesheet" href="/styles.css?v=3">
 </head>
 <body style="min-height: 100vh; display: flex; flex-direction: column; justify-content: space-between;">
 
@@ -172,7 +171,7 @@
         </div>
     </div>
 
-    <script src="/js/api.js?v=16"></script>
+    <script src="/js/api.js?v=15"></script>
     <script>
         const authModal = document.getElementById('auth-modal');
         const closeAuthModal = document.getElementById('close-auth-modal');
@@ -189,18 +188,8 @@
             authModal.classList.remove('open');
         }
 
-        // Already signed in? The nav button becomes a Dashboard shortcut
-        // instead of re-opening the auth modal.
-        if (API.getToken()) {
-            navSigninBtn.textContent = 'Dashboard';
-            navSigninBtn.addEventListener('click', () => { window.location.href = '/dashboard.html'; });
-        } else {
-            navSigninBtn.addEventListener('click', () => openModal('login'));
-        }
-        heroAuthBtn.addEventListener('click', () => {
-            if (API.getToken()) { window.location.href = '/dashboard.html'; }
-            else openModal('login');
-        });
+        navSigninBtn.addEventListener('click', () => openModal('login'));
+        heroAuthBtn.addEventListener('click', () => openModal('login'));
         closeAuthModal.addEventListener('click', closeModal);
 
         heroCreateBtn.addEventListener('click', () => {
@@ -231,6 +220,21 @@
         function clearAlerts() {
             errorBox.style.display = 'none';
             infoBox.style.display = 'none';
+        }
+
+        // Only same-origin relative paths are valid post-login destinations.
+        // Using the ?redirect= value verbatim allowed an open redirect
+        // (/index.html?redirect=https://evil.com) after a real sign-in.
+        function safeRedirect(target) {
+            if (!target) return '/dashboard.html';
+            try {
+                const url = new URL(target, window.location.origin);
+                if (url.origin !== window.location.origin) return '/dashboard.html';
+                if (!url.pathname.startsWith('/')) return '/dashboard.html';
+                return url.pathname + url.search + url.hash;
+            } catch {
+                return '/dashboard.html';
+            }
         }
 
         // Segmented tab switching
@@ -292,7 +296,7 @@
                 API.setUser({ username: res.username });
                 showToast('Welcome back, ' + res.username + '!', 'success');
                 const urlParams = new URLSearchParams(window.location.search);
-                const redirect = safeRedirectPath(urlParams.get('redirect')) || '/dashboard.html';
+                const redirect = safeRedirect(urlParams.get('redirect'));
                 setTimeout(() => { window.location.href = redirect; }, 300);
             } catch (err) {
                 showError(err.message);
@@ -328,7 +332,7 @@
                 API.setUser({ username: res.username });
                 showToast('Account created successfully!', 'success');
                 const urlParams = new URLSearchParams(window.location.search);
-                const redirect = safeRedirectPath(urlParams.get('redirect')) || '/dashboard.html';
+                const redirect = safeRedirect(urlParams.get('redirect'));
                 setTimeout(() => { window.location.href = redirect; }, 400);
             } catch (err) {
                 showError(err.message);

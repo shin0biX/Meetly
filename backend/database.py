@@ -1,12 +1,14 @@
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.orm import sessionmaker, declarative_base
 from pathlib import Path
+import os
 
 Base = declarative_base()
 
-# Store DB next to the backend (gitignored)
-DB_PATH = Path(__file__).resolve().parent / "meetly.db"
-DATABASE_URL = f"sqlite:///{DB_PATH}"
+# Store DB next to the backend (gitignored). Tests and tooling can point at an
+# isolated database without touching the developer's real Meetly data.
+DB_PATH = Path(os.environ.get("MEETLY_DB_PATH") or (Path(__file__).resolve().parent / "meetly.db"))
+DATABASE_URL = os.environ.get("MEETLY_DATABASE_URL") or f"sqlite:///{DB_PATH}"
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -24,6 +26,7 @@ def _sqlite_pragmas(dbapi_connection, _record):
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute("PRAGMA synchronous=NORMAL")
     cursor.execute("PRAGMA busy_timeout=5000")
+    cursor.execute("PRAGMA foreign_keys=ON")
     cursor.close()
 
 
@@ -31,6 +34,16 @@ def run_migrations():
     """Lightweight migrations for schema changes that `create_all` can't apply
     to existing tables. Additive columns and nullable-rebuilds live here."""
     insp = inspect(engine)
+    if "refresh_tokens" in insp.get_table_names():
+        refresh_cols = {c["name"] for c in insp.get_columns("refresh_tokens")}
+        if "session_id" not in refresh_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE refresh_tokens ADD COLUMN session_id VARCHAR"))
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_refresh_tokens_session_id ON refresh_tokens (session_id)"))
+            print("migration: added refresh_tokens.session_id")
+    if "rooms" in insp.get_table_names():
+        with engine.begin() as conn:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_rooms_owner_id ON rooms (owner_id)"))
     # User token version is additive and invalidates all existing JWTs when bumped.
     if "users" in insp.get_table_names():
         user_cols = {c["name"] for c in insp.get_columns("users")}
@@ -103,6 +116,10 @@ def run_migrations():
         if "recipient_guest_id" not in cols4:
             conn.execute(text("ALTER TABLE chat_messages ADD COLUMN recipient_guest_id VARCHAR"))
             print("migration: added chat_messages.recipient_guest_id")
+
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_room_id_id ON chat_messages (room_id, id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_sender_guest_id ON chat_messages (sender_guest_id)"))
+        conn.execute(text("CREATE INDEX IF NOT EXISTS ix_chat_messages_recipient_guest_id ON chat_messages (recipient_guest_id)"))
 
 
 def get_db():

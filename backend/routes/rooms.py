@@ -1,17 +1,19 @@
 import secrets
 import re
 from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Annotated, Optional
 from collections import defaultdict, deque
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import or_
 
 from database import get_db
 from models import User, Room, ChatMessage
 from routes.auth import get_current_user, get_optional_user
 from routes.realtime import verify_guest_token
+from config import MAX_ROOMS_PER_USER
 
 router = APIRouter(prefix="/rooms", tags=["rooms"])
 
@@ -21,15 +23,30 @@ router = APIRouter(prefix="/rooms", tags=["rooms"])
 # moved to a shared store such as Redis.
 ROOM_CREATION_LIMIT = 10
 ROOM_CREATION_WINDOW = timedelta(hours=1)
+MAX_ROOM_RATE_KEYS = 10000
 _room_creation_attempts: dict[int, deque[datetime]] = defaultdict(deque)
+_last_room_rate_cleanup: Optional[datetime] = None
 
 
 def check_room_creation_rate_limit(user_id: int) -> None:
+    global _last_room_rate_cleanup
     now = datetime.now(timezone.utc)
     attempts = _room_creation_attempts[user_id]
     cutoff = now - ROOM_CREATION_WINDOW
     while attempts and attempts[0] <= cutoff:
         attempts.popleft()
+    if len(_room_creation_attempts) > 4096 and (
+        _last_room_rate_cleanup is None or now - _last_room_rate_cleanup >= ROOM_CREATION_WINDOW
+    ):
+        _last_room_rate_cleanup = now
+        for uid, seen in list(_room_creation_attempts.items()):
+            if uid != user_id and (not seen or seen[-1] <= cutoff):
+                _room_creation_attempts.pop(uid, None)
+    if len(_room_creation_attempts) >= MAX_ROOM_RATE_KEYS:
+        for uid in _room_creation_attempts:
+            if uid != user_id:
+                _room_creation_attempts.pop(uid, None)
+                break
     if len(attempts) >= ROOM_CREATION_LIMIT:
         raise HTTPException(
             status_code=429,
@@ -68,7 +85,7 @@ def generate_room_code() -> str:
     return secrets.token_hex(16)
 
 
-ROOM_CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+ROOM_CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
 
 
 # Creating a room REQUIRES being logged in
@@ -79,12 +96,14 @@ def create_room(
     db: Annotated[Session, Depends(get_db)],
 ):
     check_room_creation_rate_limit(user.id)
+    if db.query(Room).filter(Room.owner_id == user.id).count() >= MAX_ROOMS_PER_USER:
+        raise HTTPException(status_code=429, detail="Room limit reached. Delete an unused room first.")
     name = (request.name or "").strip() or f"{user.username}'s room"
     code = (request.code or "").strip().lower()
     if not code:
         code = generate_room_code()
     if not ROOM_CODE_PATTERN.fullmatch(code):
-        raise HTTPException(status_code=400, detail="Room code may contain only letters, numbers, hyphens, and underscores")
+        raise HTTPException(status_code=400, detail="Room code must be 6-64 characters and contain only letters, numbers, hyphens, and underscores")
     if db.query(Room).filter(Room.code == code).first():
         raise HTTPException(status_code=400, detail="Room code already in use")
 
@@ -94,6 +113,8 @@ def create_room(
     try:
         db.commit()
     except IntegrityError:
+        # Another request can claim the same custom code between our lookup
+        # and insert. Return the same client error instead of a 500.
         db.rollback()
         raise HTTPException(status_code=400, detail="Room code already in use")
     db.refresh(room)
@@ -133,6 +154,58 @@ def list_rooms(
         )
         for r in rooms
     ]
+
+
+@router.delete("/{code}", status_code=204)
+async def delete_room(
+    code: str,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    code = code.strip().lower()
+    room = db.query(Room).filter(Room.code == code).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if room.owner_id != user.id:
+        raise HTTPException(status_code=403, detail="Only the room owner can delete this room")
+
+    from routes.realtime import ROOMS, SPOTLIGHTS, _clear_room_state
+    from routes.turn import revoke_turn_ticket
+    members = list(ROOMS.get(code, {}).values())
+    ROOMS.pop(code, None)
+    SPOTLIGHTS.pop(code, None)
+    _clear_room_state(code)
+    for member in members:
+        revoke_turn_ticket(member.turn_ticket)
+        try:
+            await member.websocket.close(code=4404, reason="Room deleted")
+        except Exception:
+            pass
+        try:
+            from routes.livekit import remove_livekit_participant
+            await remove_livekit_participant(code, member.client_id)
+        except Exception as exc:
+            print(f"[meetly] failed to remove LiveKit participant for deleted room: {exc}")
+    db.delete(room)
+    db.commit()
+    return Response(status_code=204)
+
+
+@router.delete("/{code}/messages", status_code=204)
+def clear_room_messages(
+    code: str,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    code = code.strip().lower()
+    room = db.query(Room).filter(Room.code == code).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if room.owner_id != user.id:
+        raise HTTPException(status_code=403, detail="Only the room owner can clear chat history")
+    db.query(ChatMessage).filter(ChatMessage.room_id == room.id).delete(synchronize_session=False)
+    db.commit()
+    return Response(status_code=204)
 
 
 # Getting room details to join allows BOTH logged-in users and guests
@@ -194,41 +267,44 @@ def room_messages(
     # authoritative WebSocket roster. This also prevents an old guest token or
     # a logged-in user who never joined from reading private chat history.
     from routes.realtime import ROOMS
-    active_members = ROOMS.get(code, {})
+    # Snapshot the roster: this synchronous endpoint runs in a threadpool
+    # while WebSocket tasks mutate the dictionary on the event-loop thread.
+    active_members = list(ROOMS.get(code, {}).copy().values())
     if user is not None:
-        is_active_member = any(m.user_id == user.id for m in active_members.values())
+        is_active_member = any(not m.dead and m.user_id == user.id for m in active_members)
     else:
-        is_active_member = any(m.guest_id == verified_guest_id for m in active_members.values())
+        is_active_member = any(not m.dead and m.guest_id == verified_guest_id for m in active_members)
     if not is_active_member:
         raise HTTPException(status_code=403, detail="Active meeting membership required")
 
-    # Over-fetch a bit since private messages the viewer can't see get
-    # dropped below, and we still want up to `limit` visible messages.
-    fetch_limit = limit * 3
+    # Apply DM visibility in SQL. The previous keyset scan was correct but
+    # could walk an entire room of other people's private messages before
+    # finding one visible row, making history requests increasingly expensive.
+    visibility = [
+        ChatMessage.is_private.is_(False),
+        ChatMessage.is_private.is_(None),  # legacy rows before the DM columns
+    ]
+    if user is not None:
+        visibility.extend([
+            ChatMessage.user_id == user.id,
+            ChatMessage.recipient_user_id == user.id,
+        ])
+    if verified_guest_id:
+        visibility.extend([
+            ChatMessage.sender_guest_id == verified_guest_id,
+            ChatMessage.recipient_guest_id == verified_guest_id,
+        ])
+
     messages = (
         db.query(ChatMessage)
         .outerjoin(User, ChatMessage.user_id == User.id)
-        .filter(ChatMessage.room_id == room.id)
-        .order_by(ChatMessage.created_at.desc())
-        .limit(fetch_limit)
+        .filter(ChatMessage.room_id == room.id, or_(*visibility))
+        .order_by(ChatMessage.id.desc())
+        .limit(limit)
         .all()
     )
-    # Walk newest-first so an early stop keeps the most recent visible
-    # messages (not the oldest ones in the fetched batch); reverse at the end
-    # for chronological display order.
     result = []
     for m in messages:
-        if m.is_private:
-            visible = False
-            if user is not None:
-                if m.user_id == user.id or m.recipient_user_id == user.id:
-                    visible = True
-            if not visible and verified_guest_id:
-                if verified_guest_id in (m.sender_guest_id, m.recipient_guest_id):
-                    visible = True
-            if not visible:
-                continue
-
         # created_at is stored as naive UTC in SQLite; mark it timezone-aware so
         # the frontend's new Date(...) converts it to the viewer's local time
         # instead of misreading UTC as local time (the old chat-time bug).
@@ -249,6 +325,4 @@ def room_messages(
                 ),
             )
         )
-        if len(result) >= limit:
-            break
     return list(reversed(result))

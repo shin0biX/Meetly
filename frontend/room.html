@@ -4,8 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>Meetly — Live Room</title>
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-    <link rel="stylesheet" href="/styles.css?v=4">
+    <link rel="stylesheet" href="/styles.css?v=3">
 </head>
 <body class="room-body">
 
@@ -20,7 +19,7 @@
             <div style="width: 1px; height: 16px; background-color: var(--border);"></div>
 
             <!-- Room Code Pill with Copy -->
-            <button id="copy-room-pill" class="room-code-pill" title="Copy invite link">
+            <button id="copy-room-pill" class="room-code-pill" title="Click to copy room code">
                 <span style="font-size: 0.6875rem; color: var(--fg-tertiary); text-transform: uppercase;">ROOM /</span>
                 <span id="room-code-label" style="color: var(--accent);">...</span>
             </button>
@@ -104,7 +103,7 @@
                         <option value="">Everyone</option>
                     </select>
                     <form id="chat-form" style="display: flex; gap: 0.5rem;" onsubmit="return false;">
-                        <input id="chat-input" type="text" placeholder="Type a message..." autocomplete="off" maxlength="1000" class="input" style="flex: 1; font-size: 0.8125rem; padding: 0.5rem 0.75rem;">
+                        <input id="chat-input" type="text" maxlength="1000" placeholder="Type a message..." autocomplete="off" class="input" style="flex: 1; font-size: 0.8125rem; padding: 0.5rem 0.75rem;">
                         <button id="chat-send" type="submit" class="btn btn-primary" style="padding: 0.5rem 0.875rem;">
                             Send
                         </button>
@@ -148,7 +147,7 @@
         </button>
 
         <!-- Screen Share Button -->
-        <button id="screen-btn" class="dock-btn" title="Share Screen">
+        <button id="screen-btn" class="dock-btn" title="Share Screen" disabled>
             <svg id="screen-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
         </button>
 
@@ -228,7 +227,7 @@
     <script src="https://cdn.jsdelivr.net/npm/livekit-client@2.15.14/dist/livekit-client.umd.min.js"
             integrity="sha384-NLIqHsfBYa4w/s036f4gh8zg+VXbIFGgdb7MWlQqZk2dBEtotPw9Ls94kkj/eL0q"
             crossorigin="anonymous"></script>
-    <script src="/js/api.js?v=16"></script>
-    <script src="/js/room.js?v=19"></script>
+    <script src="/js/api.js?v=15"></script>
+    <script src="/js/room.js?v=18"></script>
 </body>
 </html>

@@ -9,7 +9,8 @@ A real-time peer-to-peer video call + chat web app built with **FastAPI**, **Web
 - **Persistent rooms**: create rooms (auto or custom code) — rooms are private by default and joined by code/invite link; the dashboard lists *your* rooms
 - **Persistent chat**: messages are stored in SQLite and replayed when you join a room
 - **Authenticated WebSockets**: the signaling connection validates your JWT before accepting
-- Mic / camera toggles, auto-mute badges, name tags, live video grid
+- **Owner controls**: delete rooms, permanently clear chat history, promote/demote hosts, spotlight, mute, disable cameras, and remove participants
+- **Bounded growth**: configurable per-user room and per-room chat limits, plus owner-controlled deletion/purge
 - **LiveKit integration**: when configured, media flows through LiveKit's managed SFU instead of peer-to-peer mesh
 
 ## How it works
@@ -21,7 +22,7 @@ A real-time peer-to-peer video call + chat web app built with **FastAPI**, **Web
 ```
 
 - The server **coordinates** connections and **persists chat**; actual video/audio flows **peer-to-peer** (or via LiveKit SFU when configured)
-- Room membership & signaling state live in memory, so the app runs as a **single worker**
+- Room membership & signaling state live in memory, so the app runs as a **single worker**. Startup rejects `WEB_CONCURRENCY > 1`; do not pass `uvicorn --workers` until presence is moved to a shared backend.
 
 ## Stack
 
@@ -45,10 +46,19 @@ echo "MEETLY_SECRET_KEY=$(./venv/bin/python -c 'import secrets;print(secrets.tok
 # echo "LIVEKIT_URL=wss://your-livekit-project.livekit.cloud" >> .env
 # echo "LIVEKIT_API_KEY=APIxxxxxxxxxxxx" >> .env
 # echo "LIVEKIT_API_SECRET=your_secret_key" >> .env
-./venv/bin/uvicorn backend.main:app --reload --port 7000
+./venv/bin/uvicorn backend.main:app --reload --port 7000 --ws-max-size 65536
 ```
 
 Open **http://localhost:7000** → register → create/join a room. Open a second tab, log in with another account, and join the same room to test a call.
+
+## Run regression tests
+
+```bash
+./venv/bin/python -m unittest discover -s tests -v
+```
+
+Tests use an isolated temporary SQLite database (`MEETLY_DB_PATH`) and do not
+touch `backend/meetly.db`.
 
 ## Deploy as a service (systemd)
 
@@ -68,7 +78,7 @@ Meetly/
 │   ├── main.py              # FastAPI app, creates tables, serves frontend
 │   ├── config.py            # JWT secret from env/.env
 │   ├── database.py          # SQLAlchemy engine/session
-│   ├── models.py            # User, Room, ChatMessage
+│   ├── models.py            # User, UserSession, RefreshToken, Room, ChatMessage
 │   └── routes/
 │       ├── auth.py          # register / token / me
 │       ├── rooms.py         # create / list / get / messages (chat history)
@@ -81,13 +91,14 @@ Meetly/
 │   ├── room.html            # video grid + chat panel
 │   └── js/ (api.js, room.js)
 ├── test_e2e.py              # full user-journey test (register→login→room→chat)
+├── tests/                   # committed regression suite (isolated temp DB)
 ├── deploy.sh                # systemd deployment
 └── requirements.txt
 ```
 
 ## Notes & next steps
 
-- **TURN server needed for real-world calls**: STUN only works when both peers aren't behind symmetric NAT. Deploy **coturn** and add its `iceServers` to `room.js` (`CONFIG`).
+- **TURN server needed for real-world calls**: STUN only works when both peers aren't behind symmetric NAT. Deploy **coturn** and add its `iceServers` to `room.js` (`CONFIG`). Meetly renews TURN tickets during long calls; tickets are single-use. Indefinite `TURN_USERNAME`/`TURN_PASSWORD` mode is disabled by default because those provider credentials cannot be scoped to a meeting—use `TURN_STATIC_AUTH_SECRET` or explicitly opt in with `MEETLY_ALLOW_STATIC_TURN_CREDENTIALS=true`.
 - **HTTPS required** for `getUserMedia` on non-localhost. Behind a reverse proxy, use `wss://`.
 - Mesh topology degrades beyond ~6-8 participants; use an **SFU** (LiveKit / mediasoup) for larger calls.
 - **Presence lives in memory**, so it is per-process (Meetly assumes a single worker). Dead sockets
@@ -95,6 +106,22 @@ Meetly/
   immediately, while an abrupt disconnect (killed process, sleeping laptop, lost network) can keep
   a stale participant in the count for up to ~50s before it is reaped.
 - `hosting` secrets live in `.env` (gitignored); the DB `backend/meetly.db` is also gitignored.
+
+### Connection limits
+
+Meetly caps active WebSockets process-wide and per client IP, and caps live
+participants per room. Defaults can be tuned with:
+
+```env
+MEETLY_MAX_WS_CONNECTIONS=500
+MEETLY_MAX_WS_CONNECTIONS_PER_IP=20
+MEETLY_MAX_ROOM_MEMBERS=50
+MEETLY_MAX_ROOMS_PER_USER=100
+MEETLY_MAX_CHAT_MESSAGES_PER_ROOM=20000
+```
+
+Run uvicorn with `--ws-max-size 65536` so oversized WebSocket frames are rejected
+before allocation; Meetly's own 64 KiB check is a second layer.
 
 ### WebSocket origin security
 

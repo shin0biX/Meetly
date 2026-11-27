@@ -10,3 +10,5 @@ bcrypt==4.0.1
 passlib[bcrypt]
 python-multipart
 livekit-api
+# Cloudflare Realtime TURN credential generation (routes/turn.py imports httpx)
+httpx
