@@ -3,7 +3,9 @@
 JWT secret comes from the environment (or a gitignored .env). We refuse to
 start without it so a misconfigured deployment fails loudly.
 """
+import ipaddress
 import os
+from urllib.parse import urlsplit
 
 ALGORITHM = "HS256"
 # Access tokens are short-lived (30 minutes by default) and may be renewed while valid
@@ -35,8 +37,6 @@ def _load_secret() -> str:
 SECRET_KEY = _load_secret()
 
 
-import re
-
 def _load_allowed_origins() -> set[str]:
     """Return the browser origins allowed to open Meetly WebSockets.
 
@@ -66,13 +66,22 @@ def is_allowed_origin(origin: str) -> bool:
     clean_origin = origin.strip().rstrip("/")
     if clean_origin in ALLOWED_ORIGINS:
         return True
-    host = clean_origin.split("://")[-1].split(":")[0]
-    if (
-        host == "localhost"
-        or host == "127.0.0.1"
-        or host.startswith("192.168.")
-        or host.startswith("10.")
-        or bool(re.match(r"^172\.(1[6-9]|2[0-9]|3[0-1])\.", host))
-    ):
+
+    # Parse the origin properly and compare the *hostname* against real local
+    # addresses. Prefix-matching the raw string let attacker-controlled
+    # hostnames such as "192.168.1.1.evil.com", "10.attacker.net" or
+    # "172.16.foo.com" pass the private-network check and open a cross-origin
+    # WebSocket to a victim's Meetly session.
+    try:
+        host = urlsplit(clean_origin).hostname or ""
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host in {"localhost", "127.0.0.1", "::1"}:
         return True
-    return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address.is_private or address.is_loopback or address.is_link_local

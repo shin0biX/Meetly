@@ -222,6 +222,21 @@
             infoBox.style.display = 'none';
         }
 
+        // Only same-origin relative paths are valid post-login destinations.
+        // Using the ?redirect= value verbatim allowed an open redirect
+        // (/index.html?redirect=https://evil.com) after a real sign-in.
+        function safeRedirect(target) {
+            if (!target) return '/dashboard.html';
+            try {
+                const url = new URL(target, window.location.origin);
+                if (url.origin !== window.location.origin) return '/dashboard.html';
+                if (!url.pathname.startsWith('/')) return '/dashboard.html';
+                return url.pathname + url.search + url.hash;
+            } catch {
+                return '/dashboard.html';
+            }
+        }
+
         // Segmented tab switching
         const tabLogin = document.getElementById('tab-login');
         const tabRegister = document.getElementById('tab-register');
@@ -281,7 +296,7 @@
                 API.setUser({ username: res.username });
                 showToast('Welcome back, ' + res.username + '!', 'success');
                 const urlParams = new URLSearchParams(window.location.search);
-                const redirect = urlParams.get('redirect') || '/dashboard.html';
+                const redirect = safeRedirect(urlParams.get('redirect'));
                 setTimeout(() => { window.location.href = redirect; }, 300);
             } catch (err) {
                 showError(err.message);
@@ -317,7 +332,7 @@
                 API.setUser({ username: res.username });
                 showToast('Account created successfully!', 'success');
                 const urlParams = new URLSearchParams(window.location.search);
-                const redirect = urlParams.get('redirect') || '/dashboard.html';
+                const redirect = safeRedirect(urlParams.get('redirect'));
                 setTimeout(() => { window.location.href = redirect; }, 400);
             } catch (err) {
                 showError(err.message);
