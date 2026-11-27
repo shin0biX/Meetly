@@ -6,9 +6,10 @@ import os
 import secrets
 import time
 from datetime import datetime, timezone
+from collections import defaultdict, deque
 from threading import Lock
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, Header, HTTPException, Request
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/turn", tags=["turn"])
@@ -52,7 +53,8 @@ def _parse_cf_ttl(value: str) -> int:
     return ttl
 
 
-CF_TURN_TTL = _parse_cf_ttl(os.environ.get("CF_TURN_TTL", "86400"))
+CF_TURN_TTL = _parse_cf_ttl(os.environ.get("CF_TURN_TTL", "3600"))
+ALLOW_STATIC_TURN_CREDENTIALS = os.environ.get("MEETLY_ALLOW_STATIC_TURN_CREDENTIALS", "false").strip().lower() in {"1", "true", "yes"}
 
 
 class TurnCredentials(BaseModel):
@@ -68,6 +70,7 @@ class TurnCredentials(BaseModel):
 # this process has authenticated a currently connected meeting participant.
 _turn_tickets: dict[str, tuple[str, float]] = {}
 _ticket_lock = Lock()
+_credential_requests: dict[str, deque] = defaultdict(deque)
 
 
 def _load_env() -> None:
@@ -79,7 +82,7 @@ def _load_env() -> None:
     values, so re-reading is safe and fills in the missing fields.
     """
     global TURN_SECRET, TURN_REALM, TURN_URLS, TURN_STATIC_AUTH_SECRET, TURN_USERNAME, TURN_PASSWORD
-    global CF_TURN_KEY_ID, CF_TURN_API_TOKEN, CF_TURN_ENDPOINT, CF_TURN_TTL
+    global CF_TURN_KEY_ID, CF_TURN_API_TOKEN, CF_TURN_ENDPOINT, CF_TURN_TTL, ALLOW_STATIC_TURN_CREDENTIALS
     try:
         from dotenv import load_dotenv
         load_dotenv()
@@ -95,13 +98,8 @@ def _load_env() -> None:
     CF_TURN_API_TOKEN = os.environ.get("CF_TURN_API_TOKEN", "").strip()
     CF_TURN_ENDPOINT = os.environ.get("CF_TURN_ENDPOINT", "").strip() or \
         "https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers"
-    CF_TURN_TTL = _parse_cf_ttl(os.environ.get("CF_TURN_TTL", "86400"))
-
-
-# Cloudflare credential cache: one set of ICE servers shared by all clients
-# until shortly before expiry (regenerating per participant would be wasteful).
-_cf_cache: dict = {"expires": 0.0, "credential_expires": 0.0, "ice": None}
-_cf_lock = Lock()
+    CF_TURN_TTL = _parse_cf_ttl(os.environ.get("CF_TURN_TTL", "3600"))
+    ALLOW_STATIC_TURN_CREDENTIALS = os.environ.get("MEETLY_ALLOW_STATIC_TURN_CREDENTIALS", "false").strip().lower() in {"1", "true", "yes"}
 
 
 def _cf_generate_credentials() -> dict | None:
@@ -178,35 +176,45 @@ def _validate_ticket(ticket: str, room_code: str) -> bool:
         return secrets.compare_digest(ticket_room.encode("utf-8"), room_code.encode("utf-8"))
 
 
+def _rate_limit_turn(request: Request) -> None:
+    ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    q = _credential_requests[ip]
+    while q and q[0] <= now - 60:
+        q.popleft()
+    if len(q) >= 10:
+        raise HTTPException(status_code=429, detail="Too many TURN credential requests")
+    q.append(now)
+    if len(_credential_requests) > 4096:
+        for key, seen in list(_credential_requests.items()):
+            if not seen or seen[-1] <= now - 60:
+                _credential_requests.pop(key, None)
+
+
 @router.get("/credentials", response_model=TurnCredentials)
 def get_turn_credentials(
     room: str,
+    http_request: Request,
     x_meetly_turn_ticket: str | None = Header(default=None),
 ):
     """Mint TURN credentials only for a recently authenticated room participant."""
+    _rate_limit_turn(http_request)
     _load_env()
     if not x_meetly_turn_ticket or not _validate_ticket(x_meetly_turn_ticket, room):
         raise HTTPException(status_code=403, detail="Valid meeting TURN authorization required")
+    # Tickets are single-use authorization capabilities, not reusable tokens
+    # for stockpiling provider credentials.
+    revoke_turn_ticket(x_meetly_turn_ticket)
 
     ttl = TURN_CREDENTIAL_TTL
 
-    # Cloudflare Realtime (Calls) TURN mode.
+    # Cloudflare Realtime (Calls) TURN mode. Generate per participant instead
+    # of sharing one process-wide credential across every meeting.
     if CF_TURN_KEY_ID and CF_TURN_API_TOKEN:
-        now = time.time()
-        with _cf_lock:
-            ice = _cf_cache["ice"]
-            if ice is None or _cf_cache["expires"] <= now:
-                ice = _cf_generate_credentials()
-                if ice is not None:
-                    _cf_cache["ice"] = ice
-                    _cf_cache["credential_expires"] = now + CF_TURN_TTL
-                    # Refresh shortly before expiry without making short TTLs
-                    # (<=300s) regenerate on every consecutive request.
-                    margin = min(300, max(30, CF_TURN_TTL // 5))
-                    _cf_cache["expires"] = now + CF_TURN_TTL - margin
+        ice = _cf_generate_credentials()
         if ice is None:
             raise HTTPException(status_code=502, detail="TURN provider unavailable")
-        expires = _cf_cache["credential_expires"]
+        expires = time.time() + CF_TURN_TTL
         return TurnCredentials(
             url=ice["urls"][0],
             urls=ice["urls"],
@@ -217,7 +225,12 @@ def get_turn_credentials(
         )
 
     # External/static-credential mode: no local coturn required.
-    if TURN_URLS and (TURN_STATIC_AUTH_SECRET or (TURN_USERNAME and TURN_PASSWORD)):
+    if TURN_URLS and TURN_USERNAME and TURN_PASSWORD and not TURN_STATIC_AUTH_SECRET and not ALLOW_STATIC_TURN_CREDENTIALS:
+        raise HTTPException(
+            status_code=503,
+            detail="Indefinite static TURN credentials are disabled; configure TURN_STATIC_AUTH_SECRET",
+        )
+    if TURN_URLS and (TURN_STATIC_AUTH_SECRET or (ALLOW_STATIC_TURN_CREDENTIALS and TURN_USERNAME and TURN_PASSWORD)):
         if TURN_STATIC_AUTH_SECRET:
             username = str(int(time.time()) + ttl)
             credential = base64.b64encode(

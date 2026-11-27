@@ -16,9 +16,9 @@ from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisco
 from jose import JWTError, jwt
 
 from database import SessionLocal, get_db
-from models import User, Room, ChatMessage
+from models import User, Room, ChatMessage, UserSession
 from routes.auth import get_current_user
-from config import SECRET_KEY, ALGORITHM, is_allowed_origin, GUEST_TOKEN_EXPIRE_HOURS
+from config import SECRET_KEY, ALGORITHM, is_allowed_origin, GUEST_TOKEN_EXPIRE_HOURS, MAX_ROOM_MEMBERS, MAX_CHAT_MESSAGES_PER_ROOM
 from routes.turn import issue_turn_ticket, revoke_turn_ticket
 from routes.livekit import is_livekit_configured, create_meeting_ticket
 
@@ -40,7 +40,7 @@ WS_HEARTBEAT_SECONDS = 25
 WS_SEND_TIMEOUT_SECONDS = 5
 # Revalidate long-lived sockets so logout-all/token expiry also terminates
 # established signaling and LiveKit sessions, not just future HTTP requests.
-WS_AUTH_RECHECK_SECONDS = 60
+WS_AUTH_RECHECK_SECONDS = 15
 # Rooms currently being reaped — guards against recursion, because the
 # corrected peer-count broadcast can itself discover more dead sockets.
 _REAPING: set[str] = set()
@@ -117,7 +117,7 @@ def verify_guest_token(token: str, room_code: str) -> Optional[dict]:
         return None
 
 
-def _load_room_auth(room_code: str, token_user_id: Optional[int]):
+def _load_room_auth(room_code: str, token_user_id: Optional[int], session_id: Optional[str] = None):
     """Load room/user auth state in a worker thread.
 
     The WebSocket endpoint is async; running synchronous SQLite queries in it
@@ -130,6 +130,14 @@ def _load_room_auth(room_code: str, token_user_id: Optional[int]):
         if room is None:
             return None
         user = db.query(User).filter(User.id == token_user_id).first() if token_user_id is not None else None
+        if user and session_id:
+            session = db.query(UserSession).filter(
+                UserSession.id == session_id,
+                UserSession.user_id == user.id,
+                UserSession.revoked_at == None,
+            ).first()
+            if session is None:
+                user = None
         return {
             "room_id": room.id,
             "room_owner_id": room.owner_id,
@@ -141,11 +149,19 @@ def _load_room_auth(room_code: str, token_user_id: Optional[int]):
         db.close()
 
 
-def _user_token_version_current(user_id: int, expected_version) -> bool:
+def _user_token_version_current(user_id: int, expected_version, session_id: Optional[str]) -> bool:
     db = SessionLocal()
     try:
         user = db.query(User).filter(User.id == user_id).first()
-        return bool(user and user.token_version == expected_version)
+        if not user or user.token_version != expected_version:
+            return False
+        if session_id and db.query(UserSession).filter(
+            UserSession.id == session_id,
+            UserSession.user_id == user_id,
+            UserSession.revoked_at == None,
+        ).first() is None:
+            return False
+        return True
     finally:
         db.close()
 
@@ -162,14 +178,15 @@ async def _connection_auth_valid(
         except JWTError:
             return False
         return await asyncio.to_thread(
-            _user_token_version_current, user_id, payload.get("ver")
+            _user_token_version_current, user_id, payload.get("ver"), payload.get("sid")
         )
     return verify_guest_token(guest_token, room_code) is not None
 
 
 class RoomMember:
-    def __init__(self, client_id: str, name: str, websocket: WebSocket, user_id: Optional[int] = None, guest_id: Optional[str] = None, is_owner: bool = False, is_original_owner: bool = False, connection_id: Optional[str] = None):
+    def __init__(self, client_id: str, name: str, websocket: WebSocket, user_id: Optional[int] = None, guest_id: Optional[str] = None, is_owner: bool = False, is_original_owner: bool = False, connection_id: Optional[str] = None, session_id: Optional[str] = None):
         self.client_id = client_id
+        self.session_id = session_id
         # Browser-tab scoped identity. This survives a refresh in the same tab,
         # but is different for another tab. It lets us replace only the stale
         # connection created by a refresh/reconnect without treating two tabs
@@ -502,6 +519,16 @@ def persist_chat(
             recipient_name=recipient_name,
         )
         db.add(msg)
+        db.flush()
+        # Keep only the newest configured number of messages in a room. This
+        # bounds durable chat growth while preserving recent history.
+        keep_ids = db.query(ChatMessage.id).filter(
+            ChatMessage.room_id == room_id
+        ).order_by(ChatMessage.id.desc()).limit(MAX_CHAT_MESSAGES_PER_ROOM).subquery()
+        db.query(ChatMessage).filter(
+            ChatMessage.room_id == room_id,
+            ~ChatMessage.id.in_(db.query(keep_ids.c.id)),
+        ).delete(synchronize_session=False)
         db.commit()
         msg_id = msg.id
     except Exception as e:
@@ -620,13 +647,17 @@ async def websocket_endpoint(
             await websocket.close(code=4401, reason="Invalid or expired authentication")
             return
         token_user_id = token_payload.get("id")
+        token_session_id = token_payload.get("sid")
         if not token_user_id:
             await websocket.close(code=4401, reason="Invalid authentication")
             return
     else:
         token_user_id = None
+        token_session_id = None
 
-    auth_state = await asyncio.to_thread(_load_room_auth, room_code, token_user_id)
+    auth_state = await asyncio.to_thread(
+        _load_room_auth, room_code, token_user_id, token_session_id
+    )
     if auth_state is None:
         await websocket.close(code=4404, reason="Room not found")
         return
@@ -712,6 +743,10 @@ async def websocket_endpoint(
             except Exception:
                 pass
 
+    if sum(1 for existing in room_members.values() if not existing.dead) >= MAX_ROOM_MEMBERS:
+        await websocket.close(code=4429, reason="Room is full")
+        return
+
     client_id = secrets.token_hex(8)
     member = RoomMember(
         client_id=client_id,
@@ -722,6 +757,7 @@ async def websocket_endpoint(
         is_owner=is_owner or (identity in ROOM_HOSTS.get(room_code, set())),
         is_original_owner=is_owner,
         connection_id=connection_id,
+        session_id=token_session_id,
     )
     forced = ROOM_FORCED.get(room_code, {}).get(identity, {})
     if forced.get("mic"):
@@ -779,7 +815,9 @@ async def websocket_endpoint(
             # Server-signed proof of room membership; /livekit/token uses
             # it to derive the media identity (cid) — the client never
             # gets to choose its own LiveKit identity.
-            joined_msg["meeting_ticket"] = create_meeting_ticket(room_code, client_id, display_name)
+            joined_msg["meeting_ticket"] = create_meeting_ticket(
+                room_code, client_id, display_name, session_id=member.session_id
+            )
         await member.send(joined_msg)
 
         # Broadcast newcomer to existing peers
@@ -1218,6 +1256,7 @@ async def websocket_endpoint(
                         )
                 except Exception as exc:
                     print(f"[meetly] failed to apply LiveKit media restrictions: {exc}")
+                await member.send({"type": "media-ready-ack"})
 
             elif mtype == "refresh-turn":
                 if use_livekit:

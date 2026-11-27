@@ -15,6 +15,7 @@ taken from a short-lived, server-signed "meeting ticket" that realtime.py
 issues in the WebSocket `joined` message, so a LiveKit participant and a
 Meetly room member are provably the same entity.
 """
+import asyncio
 import datetime
 import os
 import re
@@ -26,10 +27,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel
 
-from database import get_db
-from models import Room
+from database import get_db, SessionLocal
+from models import Room, UserSession, LiveKitRevocation
 from config import SECRET_KEY, ALGORITHM
 
 router = APIRouter(prefix="/livekit", tags=["livekit"])
@@ -38,7 +40,8 @@ LIVEKIT_API_KEY = os.environ.get("LIVEKIT_API_KEY", "").strip()
 LIVEKIT_API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "").strip()
 LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "").strip()  # wss://... given to the client
 
-_TICKET_EXP_HOURS = 6
+_MEETING_TICKET_HOURS = 6
+_MEDIA_TOKEN_MINUTES = 15
 _IDENTITY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
@@ -144,6 +147,12 @@ def get_livekit_token(
     member = ROOMS.get(room_code, {}).get(identity)
     if member is None or member.dead:
         raise HTTPException(status_code=403, detail="Active meeting membership required")
+    if member.session_id and db.query(UserSession).filter(
+        UserSession.id == member.session_id,
+        UserSession.user_id == member.user_id,
+        UserSession.revoked_at == None,
+    ).first() is None:
+        raise HTTPException(status_code=403, detail="Meeting session has been revoked")
 
     _load_env()
     if not is_livekit_configured():
@@ -159,13 +168,52 @@ def get_livekit_token(
              .with_identity(identity)
              .with_name(display_name.strip()[:60] or identity)
              .with_grants(grants)
-             .with_ttl(datetime.timedelta(hours=_TICKET_EXP_HOURS))
+             .with_ttl(datetime.timedelta(minutes=_MEDIA_TOKEN_MINUTES))
              .to_jwt())
     return LiveKitConnectionInfo(url=LIVEKIT_URL, token=token)
 
 
+def _queue_livekit_revocation(room_code: str, identity: str) -> None:
+    db = SessionLocal()
+    try:
+        existing = db.query(LiveKitRevocation).filter(
+            LiveKitRevocation.room_code == room_code,
+            LiveKitRevocation.identity == identity,
+        ).first()
+        if existing is None:
+            db.add(LiveKitRevocation(room_code=room_code, identity=identity))
+            try:
+                db.commit()
+            except IntegrityError:
+                db.rollback()
+    finally:
+        db.close()
+
+
+def _finish_livekit_revocation(room_code: str, identity: str, error: Optional[str] = None) -> None:
+    db = SessionLocal()
+    try:
+        if error is None:
+            db.query(LiveKitRevocation).filter(
+                LiveKitRevocation.room_code == room_code,
+                LiveKitRevocation.identity == identity,
+            ).delete(synchronize_session=False)
+        else:
+            db.query(LiveKitRevocation).filter(
+                LiveKitRevocation.room_code == room_code,
+                LiveKitRevocation.identity == identity,
+            ).update({
+                LiveKitRevocation.attempts: LiveKitRevocation.attempts + 1,
+                LiveKitRevocation.last_error: error[:1000],
+            }, synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+
+
 async def remove_livekit_participant(room_code: str, identity: str) -> None:
-    """Disconnect and revoke a participant's current LiveKit session."""
+    """Durably queue, then disconnect and revoke a LiveKit participant."""
+    await asyncio.to_thread(_queue_livekit_revocation, room_code, identity)
     _load_env()
     if not is_livekit_configured():
         return
@@ -182,21 +230,46 @@ async def remove_livekit_participant(room_code: str, identity: str) -> None:
     elif service_url.startswith("ws://"):
         service_url = "http://" + service_url[len("ws://"):]
 
-    async with api.LiveKitAPI(
-        url=service_url,
-        api_key=LIVEKIT_API_KEY,
-        api_secret=LIVEKIT_API_SECRET,
-    ) as lkapi:
-        await lkapi.room.remove_participant(
-            RoomParticipantIdentity(
-                room=room_code,
-                identity=identity,
-                # Revoke media tokens issued at or before this removal. Using
-                # now-60 left the just-issued token newer than the cutoff, so
-                # it could reconnect immediately.
-                revoke_token_ts=int(time.time()),
+    try:
+        async with api.LiveKitAPI(
+            url=service_url,
+            api_key=LIVEKIT_API_KEY,
+            api_secret=LIVEKIT_API_SECRET,
+        ) as lkapi:
+            await lkapi.room.remove_participant(
+                RoomParticipantIdentity(
+                    room=room_code,
+                    identity=identity,
+                    # Revoke media tokens issued at or before this removal.
+                    revoke_token_ts=int(time.time()),
+                )
             )
-        )
+    except Exception as exc:
+        await asyncio.to_thread(_finish_livekit_revocation, room_code, identity, str(exc))
+        raise
+    await asyncio.to_thread(_finish_livekit_revocation, room_code, identity)
+
+
+async def retry_pending_livekit_revocations() -> None:
+    """Retry durable removals; called by the startup worker."""
+    def pending():
+        db = SessionLocal()
+        try:
+            return [(r.room_code, r.identity) for r in db.query(LiveKitRevocation).limit(100).all()]
+        finally:
+            db.close()
+
+    for room_code, identity in await asyncio.to_thread(pending):
+        try:
+            await remove_livekit_participant(room_code, identity)
+        except Exception as exc:
+            print(f"[meetly] LiveKit revocation retry failed: {exc}")
+
+
+async def livekit_revocation_worker() -> None:
+    while True:
+        await retry_pending_livekit_revocations()
+        await asyncio.sleep(60)
 
 
 async def set_livekit_media_muted(
@@ -267,15 +340,18 @@ async def set_livekit_publish_allowed(room_code: str, identity: str, allowed: bo
         ))
 
 
-def create_meeting_ticket(room_code: str, client_id: str, display_name: str) -> str:
+def create_meeting_ticket(room_code: str, client_id: str, display_name: str, *, session_id: Optional[str] = None) -> str:
     """Short-lived, server-signed proof that this WebSocket participant joined
     the room. Consumed by /livekit/token to derive the media identity."""
     now = datetime.datetime.now(datetime.timezone.utc)
-    return jwt.encode({
+    payload = {
         "typ": "meetly_meeting_ticket",
         "room": room_code.lower(),
         "cid": client_id,
         "name": display_name[:60],
         "iat": now,
-        "exp": now + datetime.timedelta(hours=_TICKET_EXP_HOURS),
-    }, SECRET_KEY, algorithm=ALGORITHM)
+        "exp": now + datetime.timedelta(hours=_MEETING_TICKET_HOURS),
+    }
+    if session_id:
+        payload["sid"] = session_id
+    return jwt.encode(payload, SECRET_KEY, algorithm=ALGORITHM)

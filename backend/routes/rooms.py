@@ -1,7 +1,7 @@
 import secrets
 import re
 from datetime import datetime, timezone, timedelta
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Annotated, Optional
 from collections import defaultdict, deque
@@ -13,6 +13,7 @@ from database import get_db
 from models import User, Room, ChatMessage
 from routes.auth import get_current_user, get_optional_user
 from routes.realtime import verify_guest_token
+from config import MAX_ROOMS_PER_USER
 
 router = APIRouter(prefix="/rooms", tags=["rooms"])
 
@@ -95,6 +96,8 @@ def create_room(
     db: Annotated[Session, Depends(get_db)],
 ):
     check_room_creation_rate_limit(user.id)
+    if db.query(Room).filter(Room.owner_id == user.id).count() >= MAX_ROOMS_PER_USER:
+        raise HTTPException(status_code=429, detail="Room limit reached. Delete an unused room first.")
     name = (request.name or "").strip() or f"{user.username}'s room"
     code = (request.code or "").strip().lower()
     if not code:
@@ -151,6 +154,58 @@ def list_rooms(
         )
         for r in rooms
     ]
+
+
+@router.delete("/{code}", status_code=204)
+async def delete_room(
+    code: str,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    code = code.strip().lower()
+    room = db.query(Room).filter(Room.code == code).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if room.owner_id != user.id:
+        raise HTTPException(status_code=403, detail="Only the room owner can delete this room")
+
+    from routes.realtime import ROOMS, SPOTLIGHTS, _clear_room_state
+    from routes.turn import revoke_turn_ticket
+    members = list(ROOMS.get(code, {}).values())
+    ROOMS.pop(code, None)
+    SPOTLIGHTS.pop(code, None)
+    _clear_room_state(code)
+    for member in members:
+        revoke_turn_ticket(member.turn_ticket)
+        try:
+            await member.websocket.close(code=4404, reason="Room deleted")
+        except Exception:
+            pass
+        try:
+            from routes.livekit import remove_livekit_participant
+            await remove_livekit_participant(code, member.client_id)
+        except Exception as exc:
+            print(f"[meetly] failed to remove LiveKit participant for deleted room: {exc}")
+    db.delete(room)
+    db.commit()
+    return Response(status_code=204)
+
+
+@router.delete("/{code}/messages", status_code=204)
+def clear_room_messages(
+    code: str,
+    user: Annotated[User, Depends(get_current_user)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    code = code.strip().lower()
+    room = db.query(Room).filter(Room.code == code).first()
+    if not room:
+        raise HTTPException(status_code=404, detail="Room not found")
+    if room.owner_id != user.id:
+        raise HTTPException(status_code=403, detail="Only the room owner can clear chat history")
+    db.query(ChatMessage).filter(ChatMessage.room_id == room.id).delete(synchronize_session=False)
+    db.commit()
+    return Response(status_code=204)
 
 
 # Getting room details to join allows BOTH logged-in users and guests
