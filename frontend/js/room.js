@@ -58,35 +58,58 @@
     };
 
     let turnServerEntry = null;
+    let turnRefreshTimer = null;
 
-    async function addTurnServers(turnTicket) {
-        if (!turnTicket) return;
-        // Every WebSocket join issues a fresh ticket. Replace the old TURN
-        // entry instead of caching the first credential for the whole page:
-        // TURN credentials are short-lived and recreated peers after a
-        // reconnect otherwise inherit an expired username/password.
-        if (turnServerEntry) {
-            const index = CONFIG.iceServers.indexOf(turnServerEntry);
-            if (index !== -1) CONFIG.iceServers.splice(index, 1);
-            turnServerEntry = null;
+    function requestTurnRenewal() {
+        if (state.mediaMode !== 'p2p' || state.ws?.readyState !== WebSocket.OPEN) return;
+        if (send({ type: 'refresh-turn' })) {
+            // Fallback retry if the ticket response is lost; a successful
+            // response replaces this timer with the normal renewal schedule.
+            turnRefreshTimer = setTimeout(requestTurnRenewal, 30000);
+        } else {
+            turnRefreshTimer = setTimeout(requestTurnRenewal, 30000);
         }
+    }
+
+    function scheduleTurnRenewal() {
+        if (turnRefreshTimer) clearTimeout(turnRefreshTimer);
+        // The authorization ticket lives for five minutes. Renew well before
+        // that even though the resulting TURN credential usually lasts 15m.
+        turnRefreshTimer = setTimeout(requestTurnRenewal, 4 * 60 * 1000);
+    }
+
+    async function addTurnServers(turnTicket, generation = state.wsGeneration) {
+        if (!turnTicket) return;
         try {
             const t = await apiFetch(`/turn/credentials?room=${encodeURIComponent(room)}`, {
                 headers: { 'X-Meetly-Turn-Ticket': turnTicket }
             });
+            if (generation !== state.wsGeneration) return;
             const urls = (t && Array.isArray(t.urls) && t.urls.length) ? t.urls : (t && t.url ? [t.url] : []);
             const liveUrls = urls.filter(u => u && u.length);
             if (liveUrls.length && t.username && t.credential) {
-                turnServerEntry = {
+                const newEntry = {
                     urls: liveUrls,
                     username: t.username,
                     credential: t.credential,
                 };
-                CONFIG.iceServers.push(turnServerEntry);
+                // Replace only after a successful refresh so a transient
+                // failure does not drop still-valid credentials.
+                if (turnServerEntry) {
+                    const index = CONFIG.iceServers.indexOf(turnServerEntry);
+                    if (index !== -1) CONFIG.iceServers.splice(index, 1);
+                }
+                turnServerEntry = newEntry;
+                CONFIG.iceServers.push(newEntry);
+                state.peers.forEach(pc => {
+                    try { pc.setConfiguration({ iceServers: CONFIG.iceServers }); } catch (_) {}
+                });
+                scheduleTurnRenewal();
                 console.log('TURN configured:', liveUrls.join(', '));
             }
         } catch (err) {
             console.warn('TURN unavailable:', err.message);
+            if (generation === state.wsGeneration) scheduleTurnRenewal();
         }
     }
 
@@ -98,6 +121,10 @@
         // Media transport: 'p2p' (mesh over WebSocket signaling) or 'livekit'
         // (SFU via LiveKit Cloud). The server decides in the 'joined' message.
         mediaMode: 'p2p',
+        mediaReady: false,
+        mediaPublishing: false,
+        wsGeneration: 0,
+        lkConnectionGeneration: 0,
         lkRoom: null,
         lkConnected: false,
         lkIdentity: null,
@@ -106,6 +133,7 @@
         localStream: null,
         screenStream: null,
         isScreenSharing: false,
+        screenSharePending: false,
         peers: new Map(),     // remoteId -> RTCPeerConnection
         peerNames: new Map(), // remoteId -> name
         peerMicOn: new Map(), // remoteId -> mic on (bool)
@@ -139,6 +167,8 @@
         hostSpotlightId: null,// tile the host spotlighted for everyone (used when no local pin)
         dmTarget: '',         // '' = Everyone, otherwise a peer client_id
         dmDraftBlocked: false, // selected recipient left; do not broadcast the draft
+        seenMessageIds: new Set(),
+        pendingChats: new Map(),
     };
 
     // DOM Elements
@@ -158,6 +188,10 @@
     const signinInsteadLink = document.getElementById('signin-instead-link');
     const reactionOverlay = document.getElementById('reaction-overlay');
     const chatTargetSelect = document.getElementById('chat-target-select');
+    const screenBtnElement = document.getElementById('screen-btn');
+    screenBtnElement?.setAttribute('disabled', '');
+    document.getElementById('mic-btn')?.setAttribute('disabled', '');
+    document.getElementById('cam-btn')?.setAttribute('disabled', '');
 
     if (signinInsteadLink) {
         signinInsteadLink.href = `/index.html?redirect=${encodeURIComponent('/room.html?room=' + room)}`;
@@ -233,8 +267,33 @@
         updatePeopleList();
     }
 
+    function watchLocalTracks(stream) {
+        if (!stream) return;
+        stream.getTracks().forEach(track => {
+            track.addEventListener('ended', () => {
+                if (state.localStream !== stream || state.intentionalLeave) return;
+                if (track.kind === 'audio') {
+                    state.micOn = false;
+                    renderMicControls(false);
+                    send({ type: 'mic-state', on: false });
+                    showToast('Microphone disconnected', 'error', 3000);
+                } else if (track.kind === 'video') {
+                    state.camOn = false;
+                    renderCamControls(false);
+                    send({ type: 'cam-state', on: false });
+                    showToast('Camera disconnected', 'error', 3000);
+                }
+                updatePeopleList();
+            }, { once: true });
+        });
+    }
+
     // Local Media Initialization
-    async function initLocalStream() {
+    async function initLocalStream(generation = state.wsGeneration) {
+        const isCurrent = () => generation === state.wsGeneration;
+        if (!isCurrent()) return;
+        const desiredMicOn = state.micOn;
+        const desiredCamOn = state.camOn;
         try {
             if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
                 throw new Error('Camera/microphone API unavailable on this connection.');
@@ -252,35 +311,42 @@
                 }
             }
 
+            let acquired = null;
             try {
-                state.localStream = await navigator.mediaDevices.getUserMedia({
+                acquired = await navigator.mediaDevices.getUserMedia({
                     video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' },
                     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
                 });
             } catch (mediaErr) {
                 console.warn('Full media acquisition failed, trying audio-only:', mediaErr);
                 try {
-                    state.localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-                    state.camOn = false;
+                    acquired = await navigator.mediaDevices.getUserMedia({ audio: true });
                 } catch (audioErr) {
                     console.warn('Audio-only acquisition failed, trying video-only:', audioErr);
                     try {
-                        // A browser can reject the combined request because the
-                        // mic was denied while the camera is still available.
-                        // Do not throw away a working camera in that case.
-                        state.localStream = await navigator.mediaDevices.getUserMedia({
+                        acquired = await navigator.mediaDevices.getUserMedia({
                             video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: 'user' }
                         });
-                        state.camOn = true;
-                        state.micOn = false;
                     } catch (videoErr) {
                         console.warn('Video-only acquisition failed:', videoErr);
-                        state.localStream = null;
-                        state.camOn = false;
-                        state.micOn = false;
                     }
                 }
             }
+
+            // A reconnect may have completed while the permission prompt was
+            // open. Stop this obsolete capture without touching the new one.
+            if (!isCurrent()) {
+                acquired?.getTracks().forEach(t => t.stop());
+                return;
+            }
+            state.localStream = acquired;
+            watchLocalTracks(acquired);
+            const videoTrack = acquired?.getVideoTracks()[0];
+            const audioTrack = acquired?.getAudioTracks()[0];
+            state.camOn = !!videoTrack && desiredCamOn;
+            state.micOn = !!audioTrack && desiredMicOn;
+            if (videoTrack) videoTrack.enabled = state.camOn;
+            if (audioTrack) audioTrack.enabled = state.micOn;
 
             const tile = addTile('me', name, true);
             if (state.localStream) {
@@ -296,23 +362,20 @@
                 }
                 setupAudioAnalyser(state.localStream, 'me');
             }
-            setTileCameraState('me', state.camOn);
-            setTileMicState('me', state.micOn);
-            // Publish the real device state. Previously the roster kept the
-            // server defaults (mic/cam on) for a participant whose permission
-            // was denied, so every other client showed them as unmuted.
-            setCamState(state.camOn);
-            setMicState(state.micOn);
+            if (!isCurrent()) return;
+            await setCamState(state.camOn);
+            await setMicState(state.micOn);
             updateGridLayout();
         } catch (err) {
+            if (!isCurrent()) return;
             console.warn('initLocalStream error:', err);
             const tile = addTile('me', name, true);
             state.camOn = false;
             state.micOn = false;
             setTileCameraState('me', false);
             setTileMicState('me', false);
-            setCamState(false);
-            setMicState(false);
+            await setCamState(false);
+            await setMicState(false);
             updateGridLayout();
             showToast('Camera/Microphone notice: ' + err.message, 'info', 4000);
         }
@@ -529,6 +592,29 @@
         }
     }
 
+    function playMediaWithRecovery(media) {
+        if (!media) return;
+        let resolved = false;
+        const cleanup = () => {
+            document.removeEventListener('visibilitychange', retry);
+            window.removeEventListener('focus', retry);
+        };
+        const tryPlay = () => {
+            if (!media.isConnected) { cleanup(); return; }
+            if (resolved && !media.paused) return;
+            media.play().then(() => {
+                resolved = true;
+                cleanup();
+            }).catch(() => {});
+        };
+        const retry = () => {
+            if (document.visibilityState === 'visible' && media.paused) tryPlay();
+        };
+        document.addEventListener('visibilitychange', retry);
+        window.addEventListener('focus', retry);
+        tryPlay();
+    }
+
     // WebRTC Peer Management.
     // ICE candidates that arrive before the remote description is applied are
     // buffered per-connection (and per-peer before the RTCPeerConnection even
@@ -560,24 +646,6 @@
         const pending = pc._pendingCandidates;
         pc._pendingCandidates = [];
         pending.forEach(c => pc.addIceCandidate(c).catch(console.error));
-    }
-
-    // ICE-failure recovery: a fresh offer with iceRestart is delivered through
-    // the normal offer/answer relay — the remote treats it like any offer and
-    // answers, so no extra protocol support is needed.
-    async function restartIceOffer(pc) {
-        if (pc.signalingState !== 'stable') return null;
-        pc._makingOffer = true;
-        try {
-            const offer = await pc.createOffer({ iceRestart: true });
-            await pc.setLocalDescription(offer);
-            return pc.localDescription;
-        } catch (err) {
-            console.error('ICE restart offer failed:', err);
-            return null;
-        } finally {
-            pc._makingOffer = false;
-        }
     }
 
     function createPeer(remoteId, peerName, isInitiator, isPeerOwner = false) {
@@ -644,7 +712,7 @@
                     // Muting the video element avoids double audio when the
                     // browser supplies one AV stream for both ontrack events.
                     video.muted = true;
-                    video.play().catch(() => {});
+                    playMediaWithRecovery(video);
                 }
                 if (state.mediaMode === 'p2p' && state.peerScreenSharing.get(remoteId)) {
                     tile.classList.add('screen-tile');
@@ -660,7 +728,7 @@
                 }
                 if (audio.srcObject !== event.streams[0]) {
                     audio.srcObject = event.streams[0];
-                    audio.play().catch(() => {});
+                    playMediaWithRecovery(audio);
                 }
                 setupAudioAnalyser(event.streams[0], remoteId);
             }
@@ -686,9 +754,7 @@
                 setTileConnState(remoteId, 'failed');
                 if (!pc._iceRestartAttempted && pc.signalingState === 'stable') {
                     pc._iceRestartAttempted = true;
-                    restartIceOffer(pc).then(sdp => {
-                        if (sdp) send({ type: 'offer', to: remoteId, sdp });
-                    }).catch(console.error);
+                    renegotiatePeer(pc, remoteId, { iceRestart: true }).catch(console.error);
                 }
             } else if (s === 'disconnected') {
                 setTileConnState(remoteId, 'connecting');
@@ -697,14 +763,7 @@
         setTileConnState(remoteId, 'connecting');
 
         if (isInitiator) {
-            pc._makingOffer = true;
-            pc.createOffer()
-                .then(offer => pc.setLocalDescription(offer))
-                .then(() => {
-                    send({ type: 'offer', to: remoteId, sdp: pc.localDescription });
-                })
-                .catch(console.error)
-                .finally(() => { pc._makingOffer = false; });
+            renegotiatePeer(pc, remoteId).catch(console.error);
         }
 
         return pc;
@@ -810,8 +869,10 @@
         tryPlay();
     }
 
-    async function connectLiveKit() {
-        if (state.mediaMode !== 'livekit' || !meetingTicket) return;
+    async function connectLiveKit(generation = state.wsGeneration) {
+        const lkGeneration = ++state.lkConnectionGeneration;
+        const isCurrent = () => generation === state.wsGeneration && lkGeneration === state.lkConnectionGeneration;
+        if (!isCurrent() || state.mediaMode !== 'livekit' || !meetingTicket) return;
         if (typeof LivekitClient === 'undefined') {
             throw new Error('Video library failed to load. Check your connection and refresh.');
         }
@@ -825,10 +886,12 @@
             state.lkConnected = false;
             state.suppressLiveKitDisconnect = false;
         }
+        if (!isCurrent()) return;
 
         const info = await apiFetch(`/livekit/token?room=${encodeURIComponent(room)}`, {
             headers: { Authorization: `Bearer ${meetingTicket}` }
         });
+        if (!isCurrent()) return;
         if (!info || !info.url || !info.token) {
             throw new Error('Could not get a media session from the server.');
         }
@@ -893,12 +956,16 @@
         updateGridLayout();
 
         const { stream, cameraDenied, micDenied } = await acquireLocalTracks();
-        // Preserve intentional mute/camera-off state across a signaling
-        // reconnect. The backend roster also resets to defaults on a new
-        // RoomMember, so publish tracks in the desired enabled state and
-        // announce that state below instead of silently turning devices on.
-        const desiredMicOn = state.micOn;
-        const desiredCamOn = state.camOn;
+        if (!isCurrent()) {
+            stream?.getTracks().forEach(t => t.stop());
+            if (state.lkRoom === lkRoom) {
+                state.suppressLiveKitDisconnect = true;
+                await lkRoom.disconnect().catch(() => {});
+                state.lkRoom = null;
+                state.suppressLiveKitDisconnect = false;
+            }
+            return;
+        }
 
         try {
             await lkRoom.connect(info.url, info.token);
@@ -913,69 +980,112 @@
             send({ type: 'mic-state', on: false });
             throw err;
         }
+        if (!isCurrent()) {
+            stream?.getTracks().forEach(t => t.stop());
+            state.suppressLiveKitDisconnect = true;
+            await lkRoom.disconnect().catch(() => {});
+            if (state.lkRoom === lkRoom) {
+                state.lkRoom = null;
+                state.lkConnected = false;
+            }
+            state.suppressLiveKitDisconnect = false;
+            return;
+        }
         state.lkConnected = true;
         state.lkIdentity = state.myId;
         state.lkReconnectAttempts = 0;
+        send({ type: 'media-ready' });
 
         if (!stream) {
             showToast('Camera/microphone unavailable — joined without media', 'error', 4000);
-            setMicState(false, false);
-            setCamState(false, false);
+            await setMicState(false, false);
+            await setCamState(false, false);
+            setMediaReady(true);
             updateGridLayout();
             return;
         }
 
         state.localStream = stream; // owned tracks; stopped on leave/unload
+        watchLocalTracks(stream);
         const videoTrack = stream.getVideoTracks()[0];
         const audioTrack = stream.getAudioTracks()[0];
-        if (videoTrack) videoTrack.enabled = desiredCamOn;
-        if (audioTrack) audioTrack.enabled = desiredMicOn;
 
         if (videoTrack) {
-            // publishTrack() resolves WITH the LocalTrackPublication — use
-            // that directly instead of a follow-up getTrackPublication()
-            // lookup. That lookup was racing LiveKit's internal publication
-            // map right after publish resolved: when the map hadn't caught
-            // up yet, camPub/camPub.track came back empty, the attach was
-            // silently skipped, and the code still marked the camera "on"
-            // and showed the (sourceless) video element instead of falling
-            // back to the avatar — the blank self-tile.
-            const camPub = await lkRoom.localParticipant.publishTrack(videoTrack, { source: LivekitClient.Track.Source.Camera });
-            if (camPub && camPub.track) {
+            try {
+                // publishTrack() resolves with the LocalTrackPublication; use
+                // it directly instead of racing the publication map.
+                const camPub = await lkRoom.localParticipant.publishTrack(videoTrack, { source: LivekitClient.Track.Source.Camera });
+                if (!camPub || !camPub.track) throw new Error('No camera publication');
+                if (!isCurrent()) throw new Error('Stale LiveKit connection');
                 attachAndPlay(camPub.track, video);
-                state.camOn = desiredCamOn;
-                setTileCameraState('me', desiredCamOn);
-                send({ type: 'cam-state', on: desiredCamOn });
-            } else {
-                // Publish didn't hand back a usable track — don't claim the
-                // camera is on over a blank tile; show the avatar instead.
+                // Publishing a raw track wraps it as an unmuted LocalTrack and
+                // can re-enable the underlying MediaStreamTrack. Explicitly
+                // mute the publication when the user chose camera-off.
+                if (!state.camOn) await camPub.track.mute();
+                renderCamControls(state.camOn);
+                send({ type: 'cam-state', on: state.camOn });
+            } catch (err) {
+                if (!isCurrent()) {
+                    stream.getTracks().forEach(t => t.stop());
+                    state.suppressLiveKitDisconnect = true;
+                    await lkRoom.disconnect().catch(() => {});
+                    if (state.lkRoom === lkRoom) { state.lkRoom = null; state.lkConnected = false; }
+                    state.suppressLiveKitDisconnect = false;
+                    return;
+                }
+                // A camera failure must not prevent the microphone from being
+                // published, and must not leave a false camera-on roster/UI.
+                console.warn('LiveKit camera publication failed:', err);
+                videoTrack.stop();
                 state.camOn = false;
-                setTileCameraState('me', false);
+                renderCamControls(false);
                 send({ type: 'cam-state', on: false });
+                showToast('Camera could not be started', 'error', 3000);
             }
         } else {
             state.camOn = false;
-            setTileCameraState('me', false);
+            renderCamControls(false);
             send({ type: 'cam-state', on: false });
         }
         if (cameraDenied) {
             state.camOn = false;
-            setTileCameraState('me', false);
+            renderCamControls(false);
             send({ type: 'cam-state', on: false });
         }
         if (audioTrack) {
-            await lkRoom.localParticipant.publishTrack(audioTrack, { source: LivekitClient.Track.Source.Audio });
-            state.micOn = desiredMicOn;
-            send({ type: 'mic-state', on: desiredMicOn });
+            try {
+                const audioPub = await lkRoom.localParticipant.publishTrack(audioTrack, { source: LivekitClient.Track.Source.Audio });
+                if (!isCurrent()) throw new Error('Stale LiveKit connection');
+                if (!state.micOn) await audioPub.track.mute();
+                renderMicControls(state.micOn);
+                send({ type: 'mic-state', on: state.micOn });
+            } catch (err) {
+                if (!isCurrent()) {
+                    stream.getTracks().forEach(t => t.stop());
+                    state.suppressLiveKitDisconnect = true;
+                    await lkRoom.disconnect().catch(() => {});
+                    if (state.lkRoom === lkRoom) { state.lkRoom = null; state.lkConnected = false; }
+                    state.suppressLiveKitDisconnect = false;
+                    return;
+                }
+                console.warn('LiveKit microphone publication failed:', err);
+                audioTrack.stop();
+                state.micOn = false;
+                renderMicControls(false);
+                send({ type: 'mic-state', on: false });
+                showToast('Microphone could not be started', 'error', 3000);
+            }
         } else {
             state.micOn = false;
+            renderMicControls(false);
             send({ type: 'mic-state', on: false });
         }
         if (micDenied) {
             state.micOn = false;
+            renderMicControls(false);
             send({ type: 'mic-state', on: false });
         }
-        setTileMicState('me', state.micOn);
+        setMediaReady(true);
         updatePeopleList();
         updateGridLayout();
     }
@@ -1043,7 +1153,7 @@
         const delay = Math.min(1000 * Math.pow(2, state.lkReconnectAttempts - 1), 5000);
         setTimeout(() => {
             if (state.intentionalLeave || state.ws?.readyState !== WebSocket.OPEN) return;
-            connectLiveKit().then(() => {
+            startLiveKitConnection(generation).then(() => {
                 state.lkReconnectAttempts = 0;
             }).catch(err => {
                 console.error('LiveKit reconnect failed:', err);
@@ -1098,14 +1208,33 @@
         }
     }
 
+    function setMediaControlsReady(ready) {
+        const micBtn = document.getElementById('mic-btn');
+        const camBtn = document.getElementById('cam-btn');
+        if (micBtn) micBtn.disabled = !ready;
+        if (camBtn) camBtn.disabled = !ready;
+    }
+
+    function setMediaReady(ready) {
+        state.mediaReady = ready;
+        const screenBtn = document.getElementById('screen-btn');
+        if (screenBtn) {
+            screenBtn.disabled = !ready;
+            screenBtn.title = ready ? 'Share Screen' : 'Preparing media…';
+        }
+    }
+
     // Signaling
     function send(msg) {
         if (state.ws && state.ws.readyState === WebSocket.OPEN) {
             state.ws.send(JSON.stringify(msg));
+            return true;
         }
+        return false;
     }
 
-    async function handleMessage(data) {
+    async function handleMessage(data, generation = state.wsGeneration) {
+        const isCurrent = () => generation === state.wsGeneration;
         switch (data.type) {
             case 'joined':
                 state.myId = data.id;
@@ -1120,16 +1249,22 @@
                 state.isOwner = !!data.is_owner;
                 state.isOriginalOwner = !!data.is_original_owner;
                 // Every backend RoomMember starts with fresh connection-scoped
-                // flags. Clear the matching client state on rejoin so a stale
-                // force-mute or raised hand does not survive a reconnect.
-                state.selfForceMuted = false;
-                state.selfCamForcedOff = false;
+                // flags. Restore the authoritative roster values (including
+                // persistent host restrictions) instead of leaving stale UI.
+                state.micOn = data.mic_on !== false;
+                state.camOn = data.cam_on !== false;
+                state.selfForceMuted = !!data.host_muted;
+                state.selfCamForcedOff = !!data.host_cam_off;
+                renderMicControls(state.micOn);
+                renderCamControls(state.camOn);
                 state.handRaised = false;
                 setTileHandState('me', false);
                 if (raiseHandLabel) raiseHandLabel.textContent = 'Raise Hand';
                 raiseHandBtn?.classList.remove('active');
                 state.hostSpotlightId = data.spotlight || null;
                 state.mediaMode = data.media === 'livekit' ? 'livekit' : 'p2p';
+                setMediaReady(false);
+                setMediaControlsReady(false);
                 if (data.meeting_ticket) meetingTicket = data.meeting_ticket;
 
                 if (hostBadge) {
@@ -1140,26 +1275,32 @@
                 // Fresh roster from the server on (re)join: nothing is stale yet.
                 state.departed.clear();
 
+                // Use the five-minute TURN ticket before any potentially slow
+                // history or permission prompt can expire it.
+                if (state.mediaMode === 'p2p') {
+                    await addTurnServers(data.turn_ticket, generation);
+                    if (!isCurrent()) return;
+                }
+
                 // The server-issued guest credential now exists, so history can
                 // be loaded immediately without waiting for camera permissions
                 // or LiveKit/P2P media initialization.
-                await loadChatHistory().catch(e => console.warn('Chat history load notice:', e));
+                await loadChatHistory(generation).catch(e => console.warn('Chat history load notice:', e));
+                if (!isCurrent()) return;
 
                 if (state.mediaMode === 'livekit') {
                     // Media (audio/video) flows through LiveKit's SFU; the
                     // roster below only updates presence/tiles metadata.
-                    connectLiveKit().catch(err => {
+                    startLiveKitConnection(generation).catch(err => {
                         console.error('LiveKit connect failed:', err);
                         showToast('Could not start video/audio: ' + err.message, 'error', 5000);
                     });
                 } else {
-                    // P2P mesh: TURN credentials are issued only after the
-                    // server has authenticated this WebSocket as a legitimate
-                    // room participant.
-                    await addTurnServers(data.turn_ticket);
                     // Local media must exist before offers go out (tracks are
                     // added when each peer connection is created).
-                    await initLocalStream();
+                    await initLocalStream(generation);
+                    setMediaReady(true);
+                    setMediaControlsReady(true);
                     if (state.isScreenSharing) send({ type: 'screen-share-state', on: true });
                     data.peers.forEach(p => {
                         createPeer(p.id, p.name, true, !!p.is_owner);
@@ -1201,6 +1342,10 @@
                 updateChatTargetOptions();
                 updateGridLayout();
                 updatePeopleList();
+                break;
+
+            case 'turn-ticket':
+                addTurnServers(data.ticket, generation).catch(err => console.warn('TURN renewal failed:', err));
                 break;
 
             case 'peer-joined':
@@ -1273,11 +1418,32 @@
             case 'chat':
                 if (data.private) {
                     // A DM sent to me — data.name is the sender
-                    appendChat(data.name, data.text, false, null, { private: true, label: 'Private' });
+                    appendChat(data.name, data.text, false, null, { private: true, label: 'Private', id: data.id });
                 } else {
-                    appendChat(data.name, data.text, false);
+                    appendChat(data.name, data.text, false, null, { id: data.id });
                 }
                 break;
+
+            case 'chat-ack': {
+                const pending = state.pendingChats.get(data.client_msg_id);
+                if (!pending) break;
+                pending.element?.classList.remove('chat-pending');
+                state.pendingChats.delete(data.client_msg_id);
+                if (data.persisted === false) {
+                    showToast('Delivered live, but could not be saved to chat history.', 'error', 4000);
+                }
+                break;
+            }
+
+            case 'chat-rejected': {
+                const pending = state.pendingChats.get(data.client_msg_id);
+                if (!pending) break;
+                pending.element?.remove();
+                state.pendingChats.delete(data.client_msg_id);
+                if (!chatInput.value.trim()) chatInput.value = pending.text;
+                showToast(data.reason || 'Message was not delivered.', 'error', 4000);
+                break;
+            }
 
             case 'kicked':
                 state.intentionalLeave = true;
@@ -1323,7 +1489,7 @@
                 // unmuting myself is rejected until a host allows me again.
                 state.selfForceMuted = true;
                 if (state.micOn) {
-                    setMicState(false, false);
+                    await setMicState(false, false);
                     showToast('Host muted your microphone', 'error', 3000);
                 }
                 break;
@@ -1331,7 +1497,7 @@
             case 'mic-unmuted':
                 // A host released the force-mute on me.
                 state.selfForceMuted = false;
-                setMicState(data.on !== false, false);
+                await setMicState(data.on !== false, false);
                 showToast('A host allowed your microphone', 'success', 3000);
                 break;
 
@@ -1339,7 +1505,7 @@
                 // Host turned off my camera. Also enforced server-side.
                 state.selfCamForcedOff = true;
                 if (state.camOn) {
-                    setCamState(false, false);
+                    await setCamState(false, false);
                     showToast('Host turned off your camera', 'error', 3000);
                 }
                 break;
@@ -1347,7 +1513,7 @@
             case 'cam-unmuted':
                 // A host released the forced camera-off on me.
                 state.selfCamForcedOff = false;
-                setCamState(data.on !== false, false);
+                await setCamState(data.on !== false, false);
                 showToast('A host allowed your camera', 'success', 3000);
                 break;
 
@@ -1456,6 +1622,15 @@
 
     // Chat Management
     function appendChat(fromName, text, self, timeStr = null, opts = {}) {
+        if (opts.id !== undefined && opts.id !== null) {
+            if (state.seenMessageIds.has(opts.id)) return;
+            state.seenMessageIds.add(opts.id);
+            // Keep memory bounded during long calls while retaining enough
+            // history to dedupe a delayed live/history response.
+            if (state.seenMessageIds.size > 2000) {
+                state.seenMessageIds.delete(state.seenMessageIds.values().next().value);
+            }
+        }
         const time = timeStr || new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
         const isPrivate = !!opts.private;
         const div = document.createElement('div');
@@ -1480,6 +1655,7 @@
                     : 'chat-bubble chat-bubble-received');
 
         div.innerHTML = `${meta}<div class="${bubbleClass}">${escapeHtml(text)}</div>`;
+        if (opts.pendingId) div.classList.add('chat-pending');
 
         chatMessages.appendChild(div);
         chatMessages.scrollTop = chatMessages.scrollHeight;
@@ -1491,6 +1667,7 @@
                 unreadBadge.style.display = 'flex';
             }
         }
+        return div;
     }
 
     function sendChat() {
@@ -1503,14 +1680,24 @@
         }
 
         const targetId = chatTargetSelect ? chatTargetSelect.value : '';
+        const clientMsgId = globalThis.crypto?.randomUUID
+            ? globalThis.crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+        const payload = targetId
+            ? { type: 'chat', text, to: targetId, client_msg_id: clientMsgId }
+            : { type: 'chat', text, client_msg_id: clientMsgId };
+        if (!send(payload)) {
+            showToast('Message not sent — you are disconnected. Reconnecting…', 'error', 3500);
+            return;
+        }
+        let element;
         if (targetId) {
             const targetName = state.peerNames.get(targetId) || 'them';
-            appendChat(name, text, true, null, { private: true, label: `to ${targetName}` });
-            send({ type: 'chat', text, to: targetId });
+            element = appendChat(name, text, true, null, { private: true, label: `to ${targetName}`, pendingId: clientMsgId });
         } else {
-            appendChat(name, text, true);
-            send({ type: 'chat', text });
+            element = appendChat(name, text, true, null, { pendingId: clientMsgId });
         }
+        state.pendingChats.set(clientMsgId, { element, text, targetId });
         chatInput.value = '';
     }
 
@@ -1681,7 +1868,7 @@
     // transceiver was promoted. Calls made while another offer is in flight
     // are coalesced and run once signaling returns to stable instead of being
     // dropped (the old screen-share path simply gave up in that case).
-    function renegotiatePeer(pc, remoteId) {
+    function renegotiatePeer(pc, remoteId, options = {}) {
         if (!state.peers.has(remoteId) || pc.signalingState === 'closed') return Promise.resolve();
         pc._renegotiateRequested = true;
         if (pc._renegotiating) return pc._renegotiating;
@@ -1704,12 +1891,19 @@
                 if (pc.signalingState === 'closed' || state.peers.get(remoteId) !== pc) break;
                 pc._makingOffer = true;
                 try {
-                    await pc.setLocalDescription(await pc.createOffer());
+                    await pc.setLocalDescription(await pc.createOffer(
+                        options.iceRestart ? { iceRestart: true } : undefined
+                    ));
                     if (state.peers.get(remoteId) === pc) {
                         send({ type: 'offer', to: remoteId, sdp: pc.localDescription });
+                        pc._renegotiateRetries = 0;
                     }
                 } catch (err) {
                     console.error('Peer renegotiation failed:', remoteId, err);
+                    pc._renegotiateRetries = (pc._renegotiateRetries || 0) + 1;
+                    if (pc._renegotiateRetries <= 3 && state.peers.get(remoteId) === pc) {
+                        setTimeout(() => renegotiatePeer(pc, remoteId, options).catch(console.error), 1000);
+                    }
                 } finally {
                     pc._makingOffer = false;
                 }
@@ -1767,7 +1961,7 @@
                 throw new Error(`No ${kind} track was returned`);
             }
             if (state.localStream && typeof MediaStream !== 'undefined') {
-                state.localStream = new MediaStream([...state.localStream.getTracks(), track]);
+                state.localStream = new MediaStream([...state.localStream.getTracks().filter(t => t.readyState !== 'ended'), track]);
             } else {
                 state.localStream = acquired;
             }
@@ -1790,104 +1984,110 @@
         }
     }
 
+    function renderMicControls(on) {
+        const micBtn = document.getElementById('mic-btn');
+        const iconOn = document.getElementById('mic-icon-on');
+        const iconOff = document.getElementById('mic-icon-off');
+        if (micBtn && iconOn && iconOff) {
+            micBtn.classList.toggle('active', !on);
+            iconOn.style.display = on ? 'block' : 'none';
+            iconOff.style.display = on ? 'none' : 'block';
+        }
+        setTileMicState('me', on);
+    }
+
+    function renderCamControls(on) {
+        const camBtn = document.getElementById('cam-btn');
+        const iconOn = document.getElementById('cam-icon-on');
+        const iconOff = document.getElementById('cam-icon-off');
+        if (camBtn && iconOn && iconOff) {
+            camBtn.classList.toggle('active', !on);
+            iconOn.style.display = on ? 'block' : 'none';
+            iconOff.style.display = on ? 'none' : 'block';
+        }
+        setTileCameraState('me', on);
+    }
+
     // Controls Logic
+    function startLiveKitConnection(generation) {
+        state.mediaPublishing = true;
+        setMediaControlsReady(false);
+        return connectLiveKit(generation).finally(() => {
+            if (generation === state.wsGeneration) {
+                state.mediaPublishing = false;
+                setMediaControlsReady(true);
+            }
+        });
+    }
+
     async function setMicState(on, announce = true) {
-        if (on && !state.lkRoom && !state.localStream?.getAudioTracks().length) {
+        if (state.mediaPublishing) {
+            // Initial LiveKit publication owns the SDK calls. Remember the
+            // user's choice and apply it when the publication resolves instead
+            // of creating a competing same-source publication.
+            state.micOn = on;
+            renderMicControls(on);
+            if (announce) send({ type: 'mic-state', on });
+            return;
+        }
+        if (on && !state.lkRoom && !state.localStream?.getAudioTracks().some(t => t.readyState !== 'ended')) {
             // Previously this only toggled existing tracks. With no mic track
             // it still flipped the UI and announced "on", so a participant
             // who initially denied permission could never actually re-enable.
             on = await acquireP2pTrack('audio');
         }
-        state.micOn = on;
         if (state.lkRoom) {
-            // LiveKit mode: mute at the publisher so every subscriber sees it.
-            state.lkRoom.localParticipant.setMicrophoneEnabled(on).then(() => {
-                // Enabling may have had to acquire the mic fresh; a failure
-                // leaves us muted — reflect that instead of trusting the toggle.
+            // Wait for the SDK and roll back optimistically enabled UI/roster
+            // state if acquisition or publication fails.
+            try {
+                await state.lkRoom.localParticipant.setMicrophoneEnabled(on);
                 if (on) {
                     const pub = state.lkRoom?.localParticipant.getTrackPublication(LivekitClient.Track.Source.Microphone);
-                    if (!pub || !pub.track) {
-                        state.micOn = false;
-                        showToast('Microphone could not be started', 'error', 3000);
-                        updatePeopleList();
-                    }
+                    if (!pub || !pub.track) throw new Error('No microphone publication');
                 }
-            }).catch(err => {
+            } catch (err) {
                 console.warn('setMicrophoneEnabled failed:', err);
-                state.micOn = false;
-                if (on) showToast('Microphone could not be started', 'error', 3000);
-                updatePeopleList();
-            });
+                on = false;
+                if (announce) showToast('Microphone could not be started', 'error', 3000);
+            }
         } else if (state.localStream) {
             state.localStream.getAudioTracks().forEach(t => t.enabled = on);
         }
-        const micBtn = document.getElementById('mic-btn');
-        const iconOn = document.getElementById('mic-icon-on');
-        const iconOff = document.getElementById('mic-icon-off');
-        if (micBtn && iconOn && iconOff) {
-            if (on) {
-                micBtn.classList.remove('active');
-                iconOn.style.display = 'block';
-                iconOff.style.display = 'none';
-            } else {
-                micBtn.classList.add('active');
-                iconOn.style.display = 'none';
-                iconOff.style.display = 'block';
-            }
-        }
-        setTileMicState('me', on);
+        state.micOn = on;
+        renderMicControls(on);
         if (announce) send({ type: 'mic-state', on });
         updatePeopleList();
     }
 
     async function setCamState(on, announce = true) {
-        if (on && !state.lkRoom && !state.localStream?.getVideoTracks().length) {
+        if (state.mediaPublishing) {
+            state.camOn = on;
+            renderCamControls(on);
+            if (announce) send({ type: 'cam-state', on });
+            return;
+        }
+        if (on && !state.lkRoom && !state.localStream?.getVideoTracks().some(t => t.readyState !== 'ended')) {
             on = await acquireP2pTrack('video');
         }
-        state.camOn = on;
         if (state.lkRoom) {
-            state.lkRoom.localParticipant.setCameraEnabled(on).then(() => {
+            try {
+                await state.lkRoom.localParticipant.setCameraEnabled(on);
                 const pub = state.lkRoom?.localParticipant.getTrackPublication(LivekitClient.Track.Source.Camera);
-                if (on && (!pub || !pub.track)) {
-                    // Enabling failed to produce a track (denied earlier or
-                    // device gone) — show the avatar, not a black tile.
-                    state.camOn = false;
-                    setTileCameraState('me', false);
-                    send({ type: 'cam-state', on: false });
-                    showToast('Camera could not be started', 'error', 3000);
-                    updatePeopleList();
-                } else if (on && pub && pub.track) {
-                    setTileCameraState('me', true);
-                    // A re-enable can hand back a fresh track — re-attach so
-                    // the local tile keeps showing it.
+                if (on && (!pub || !pub.track)) throw new Error('No camera publication');
+                if (on && pub && pub.track) {
                     const video = document.getElementById('tile-me')?.querySelector('video');
                     if (video) attachAndPlay(pub.track, video);
                 }
-            }).catch(err => {
+            } catch (err) {
                 console.warn('setCameraEnabled failed:', err);
-                state.camOn = false;
-                setTileCameraState('me', false);
-                if (on) showToast('Camera could not be started', 'error', 3000);
-                updatePeopleList();
-            });
+                on = false;
+                if (announce) showToast('Camera could not be started', 'error', 3000);
+            }
         } else if (state.localStream) {
             state.localStream.getVideoTracks().forEach(t => t.enabled = on);
         }
-        const camBtn = document.getElementById('cam-btn');
-        const iconOn = document.getElementById('cam-icon-on');
-        const iconOff = document.getElementById('cam-icon-off');
-        if (camBtn && iconOn && iconOff) {
-            if (on) {
-                camBtn.classList.remove('active');
-                iconOn.style.display = 'block';
-                iconOff.style.display = 'none';
-            } else {
-                camBtn.classList.add('active');
-                iconOn.style.display = 'none';
-                iconOff.style.display = 'block';
-            }
-        }
-        setTileCameraState('me', on);
+        state.camOn = on;
+        renderCamControls(on);
         if (announce) send({ type: 'cam-state', on });
         updatePeopleList();
     }
@@ -1933,17 +2133,23 @@
     }
 
     async function toggleScreenShare() {
+        if (!state.mediaReady) {
+            showToast('Media is still preparing. Try again in a moment.', 'info', 2500);
+            return;
+        }
         if (state.mediaMode === 'livekit') {
             await toggleScreenShareLiveKit();
             return;
         }
         const screenBtn = document.getElementById('screen-btn');
+        if (state.screenSharePending) return;
 
         if (state.isScreenSharing) {
             stopScreenShare();
             return;
         }
 
+        state.screenSharePending = true;
         try {
             state.screenStream = await navigator.mediaDevices.getDisplayMedia({
                 video: { cursor: 'always' },
@@ -1981,6 +2187,8 @@
         } catch (err) {
             console.log('Screen share notice:', err);
             stopScreenShare();
+        } finally {
+            state.screenSharePending = false;
         }
     }
 
@@ -1988,7 +2196,7 @@
     // source, so it arrives as its own tile for everyone (instead of replacing
     // the camera feed the way the P2P mesh has to).
     async function toggleScreenShareLiveKit() {
-        if (!state.lkRoom) return;
+        if (!state.lkRoom || state.screenSharePending) return;
         const screenBtn = document.getElementById('screen-btn');
 
         if (state.isScreenSharing) {
@@ -1996,28 +2204,30 @@
             return;
         }
 
+        state.screenSharePending = true;
         try {
             // contentHint 'detail' tells the encoder this is text/graphics:
             // preserve sharpness instead of optimizing for motion.
             await state.lkRoom.localParticipant.setScreenShareEnabled(true, { audio: false, contentHint: 'detail' });
+            const screenPub = state.lkRoom.localParticipant.getTrackPublication(LivekitClient.Track.Source.ScreenShare);
+            if (!screenPub || !screenPub.track) throw new Error('No screen-share publication');
             state.isScreenSharing = true;
             if (screenBtn) screenBtn.className = 'dock-btn dock-btn-sharing';
             showToast('Screen sharing started', 'success');
 
-            const screenPub = state.lkRoom.localParticipant.getTrackPublication(LivekitClient.Track.Source.ScreenShare);
-            if (screenPub && screenPub.track) {
-                const tile = addTile('me-screen', `${name}'s screen`, false);
-                screenPub.track.attach(tile.querySelector('video'));
-                tile.classList.add('screen-tile');
-                state.localPinId = 'me-screen';
-                updateGridLayout();
-                // Browser's native "Stop sharing" button
-                screenPub.track.mediaStreamTrack.onended = () => stopScreenShareLiveKit();
-            }
+            const tile = addTile('me-screen', `${name}'s screen`, false);
+            screenPub.track.attach(tile.querySelector('video'));
+            tile.classList.add('screen-tile');
+            state.localPinId = 'me-screen';
+            updateGridLayout();
+            // Browser's native "Stop sharing" button
+            screenPub.track.mediaStreamTrack.onended = () => stopScreenShareLiveKit();
         } catch (err) {
             console.log('Screen share notice:', err);
             state.isScreenSharing = false;
             if (screenBtn) screenBtn.className = 'dock-btn';
+        } finally {
+            state.screenSharePending = false;
         }
     }
 
@@ -2029,6 +2239,8 @@
         if (screenBtn) screenBtn.className = 'dock-btn';
 
         await state.lkRoom.localParticipant.setScreenShareEnabled(false).catch(() => {});
+        state.screenStream?.getTracks().forEach(t => t.stop());
+        state.screenStream = null;
         if (state.localPinId === 'me-screen') state.localPinId = null;
         removeTile('me-screen');
         showToast('Screen sharing stopped', 'info');
@@ -2144,6 +2356,7 @@
         }
 
         const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+        const generation = ++state.wsGeneration;
         const socket = new WebSocket(`${proto}://${location.host}/ws/${room}`);
         state.ws = socket;
 
@@ -2173,15 +2386,15 @@
                 console.error('Invalid WebSocket JSON:', err);
                 return;
             }
-            if (state.ws !== socket) return;
+            if (state.ws !== socket || generation !== state.wsGeneration) return;
             if (data && (data.type === 'ping' || data.type === 'kicked')) {
-                handleMessage(data).catch(console.error);
+                handleMessage(data, generation).catch(console.error);
                 return;
             }
             handleQueue = handleQueue
                 .then(() => {
-                    if (state.ws !== socket) return;
-                    return handleMessage(data);
+                    if (state.ws !== socket || generation !== state.wsGeneration) return;
+                    return handleMessage(data, generation);
                 })
                 .catch(console.error);
         };
@@ -2212,6 +2425,13 @@
                 // explanation and does the redirect; don't log the user out.
                 if (event.code === 4403) {
                     setConnBadgeStatus('Removed', 'error');
+                    // Normally the 'kicked' message arrives first and sets
+                    // intentionalLeave. If it was lost, the close reason is
+                    // still enough to tear down and redirect instead of
+                    // leaving the participant stuck on a dead stage.
+                    alert(event.reason || 'You were removed from this room by the host.');
+                    sessionStorage.removeItem('meetly_room');
+                    window.location.href = '/index.html';
                     return;
                 }
 
@@ -2243,6 +2463,10 @@
 
     function attemptReconnect() {
         if (state.intentionalLeave) return;
+        // Invalidate in-flight join/media work immediately, not only when the
+        // replacement socket eventually opens after backoff/token refresh.
+        state.wsGeneration++;
+        if (turnRefreshTimer) clearTimeout(turnRefreshTimer);
         if (state.reconnectAttempts >= state.maxReconnectAttempts) {
             setConnBadgeStatus('Disconnected', 'error');
             showToast('Connection lost. Please rejoin the call.', 'error');
@@ -2253,6 +2477,15 @@
             state.screenStream?.getTracks().forEach(t => t.stop());
             state.localStream = null;
             state.screenStream = null;
+            state.isScreenSharing = false;
+            state.screenSharePending = false;
+            setMediaReady(false);
+            setMediaControlsReady(false);
+            const screenBtn = document.getElementById('screen-btn');
+            if (screenBtn) screenBtn.className = 'dock-btn';
+            document.getElementById('tile-me')?.classList.remove('screen-tile');
+            removeTile('me-screen');
+            if (turnRefreshTimer) clearTimeout(turnRefreshTimer);
             return;
         }
 
@@ -2263,11 +2496,10 @@
 
         setTimeout(async () => {
             if (state.intentionalLeave) return;
-            if (state.mediaMode === 'livekit' && state.isScreenSharing) {
-                // The SFU room is torn down on signaling reconnect and a new
-                // display-surface capture requires a user gesture. Reset the
-                // stale sharing state instead of leaving the button claiming
-                // an active share that the replacement room never publishes.
+            if (state.isScreenSharing) {
+                // A transport change (P2P -> LiveKit) cannot carry a P2P
+                // display capture into the SFU. Stop it on reconnect and let
+                // the user explicitly start a new share.
                 state.isScreenSharing = false;
                 state.screenStream?.getTracks().forEach(t => t.stop());
                 state.screenStream = null;
@@ -2318,6 +2550,16 @@
         const shareUrl = `${window.location.origin}/room.html?room=${room}`;
         copyToClipboard(shareUrl, `Invite link for room "${room}" copied!`);
     }
+
+    // Mobile browsers may block unmuted remote playback until a user gesture.
+    function unlockRemoteMedia() {
+        document.querySelectorAll('.video-tile audio').forEach(audio => audio.play().catch(() => {}));
+        if (state.lkRoom && typeof state.lkRoom.startAudio === 'function') {
+            state.lkRoom.startAudio().catch(() => {});
+        }
+    }
+    document.addEventListener('pointerdown', unlockRemoteMedia);
+    window.addEventListener('keydown', unlockRemoteMedia);
 
     // Event Bindings
     document.getElementById('mic-btn')?.addEventListener('click', toggleMic);
@@ -2390,7 +2632,7 @@
     });
 
     // Initial Chat History
-    async function loadChatHistory() {
+    async function loadChatHistory(generation = state.wsGeneration) {
         try {
             // Guest credentials are sent in the Authorization header, never in
             // the URL, so they are not exposed through browser history or URL logs.
@@ -2399,16 +2641,22 @@
                 ? { headers: { Authorization: `Bearer ${guestToken}` } }
                 : {};
             const msgs = await apiFetch(`/rooms/${room}/messages`, options);
+            if (generation !== state.wsGeneration) return;
+            // A successful history response is a fresh snapshot. Clear both
+            // the DOM and the dedupe set so reconnecting does not make every
+            // already-seen historical message disappear.
+            chatMessages.innerHTML = '';
+            state.seenMessageIds.clear();
+            state.pendingChats.clear();
             if (msgs && msgs.length > 0) {
-                chatMessages.innerHTML = '';
                 msgs.forEach(m => {
                     const isSelf = Boolean(m.is_self);
                     const time = m.created_at ? new Date(m.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null;
                     if (m.is_private) {
                         const label = isSelf ? `to ${m.to_name || 'someone'}` : 'Private';
-                        appendChat(m.username, m.text, isSelf, time, { private: true, label });
+                        appendChat(m.username, m.text, isSelf, time, { private: true, label, id: m.id });
                     } else {
-                        appendChat(m.username, m.text, isSelf, time);
+                        appendChat(m.username, m.text, isSelf, time, { id: m.id });
                     }
                 });
                 // Replaying stored history is not "new" activity; don't leave a
