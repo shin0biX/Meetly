@@ -2,7 +2,7 @@ import time
 from collections import defaultdict
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Annotated, Optional
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
@@ -56,6 +56,18 @@ class RegisterRequest(BaseModel):
     email: EmailStr
     full_name: str = Field(default="", max_length=100)
     password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        # bcrypt has a hard 72-byte input limit and rejects NUL bytes. Without
+        # this check passlib silently truncated long passwords (so a 73rd
+        # character did not change the password) and NUL caused a 500.
+        if "\x00" in value:
+            raise ValueError("Password cannot contain NUL characters")
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must be at most 72 UTF-8 bytes")
+        return value
 
 
 class UserOut(BaseModel):
@@ -123,6 +135,10 @@ _DUMMY_BCRYPT_HASH = bcrypt_context.hash("meetly-timing-equalizer")
 
 
 def authenticate_user(db: Session, username: str, password: str) -> User | None:
+    # Reject values bcrypt cannot represent before calling passlib. This keeps
+    # malformed login input a normal 401 instead of a PasswordValueError 500.
+    if "\x00" in password or len(password.encode("utf-8")) > 72:
+        return None
     user = db.query(User).filter(User.username == username).first()
     if not user:
         bcrypt_context.verify(password, _DUMMY_BCRYPT_HASH)
@@ -176,7 +192,7 @@ def _hash_refresh_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def create_refresh_token_for_user(user: User, db: Session, *, original_session_start=None, request: Request | None = None) -> str:
+def create_refresh_token_for_user(user: User, db: Session, *, original_session_start=None, request: Request | None = None, commit: bool = True) -> str:
     now = datetime.now(timezone.utc)
     original = original_session_start or now
     if original.tzinfo is None:
@@ -193,7 +209,8 @@ def create_refresh_token_for_user(user: User, db: Session, *, original_session_s
         ip_address=(request.client.host if request and request.client else None),
     )
     db.add(refresh)
-    db.commit()
+    if commit:
+        db.commit()
     return raw_token
 
 
@@ -212,7 +229,20 @@ def login(
     if not user:
         raise HTTPException(status_code=401, detail="Incorrect username or password")
     access_token = create_access_token(user.username, user.id, user.token_version)
+    issued_version = user.token_version
     refresh_token = create_refresh_token_for_user(user, db, request=request)
+    # logout-all can commit between authenticate_user() and the refresh-token
+    # insert. Re-check the version after the insert: if it changed, revoke the
+    # just-created session instead of letting a concurrent login survive the
+    # global revocation. If logout-all commits after this check, its UPDATE
+    # sees and revokes the new row.
+    db.refresh(user)
+    if user.token_version != issued_version:
+        db.query(RefreshToken).filter(
+            RefreshToken.token_hash == _hash_refresh_token(refresh_token)
+        ).update({RefreshToken.revoked: True}, synchronize_session=False)
+        db.commit()
+        raise HTTPException(status_code=401, detail="Session was revoked")
     return {"access_token": access_token, "refresh_token": refresh_token, "token_type": "bearer", "username": user.username}
 
 
@@ -221,48 +251,99 @@ def me(current_user: Annotated[User, Depends(get_current_user)]):
     return current_user
 
 
+def _revoke_refresh_family(
+    db: Session,
+    user_id: int,
+    *,
+    session_start: Optional[datetime] = None,
+    invalidate_access: bool = False,
+) -> None:
+    """Revoke live refresh tokens belonging to one login session.
+
+    Independent logins have different ``original_session_start`` values and
+    must not be revoked because a token from another session was replayed.
+    Access-token revocation is user-wide because access JWTs carry the user's
+    token_version rather than a session identifier.
+    """
+    query = db.query(RefreshToken).filter(
+        RefreshToken.user_id == user_id,
+        RefreshToken.revoked == False,
+    )
+    if session_start is not None:
+        query = query.filter(RefreshToken.original_session_start == session_start)
+    query.update({RefreshToken.revoked: True}, synchronize_session=False)
+    if invalidate_access:
+        db.query(User).filter(User.id == user_id).update(
+            {User.token_version: User.token_version + 1},
+            synchronize_session=False,
+        )
+    db.commit()
+
+
 @router.post("/refresh")
 def refresh(payload: RefreshRequest, db: Annotated[Session, Depends(get_db)], request: Request):
     now = datetime.now(timezone.utc)
     stored = db.query(RefreshToken).filter(RefreshToken.token_hash == _hash_refresh_token(payload.refresh_token)).first()
     if not stored:
         raise HTTPException(status_code=401, detail="Invalid refresh token")
+    session_start = stored.original_session_start.replace(tzinfo=timezone.utc) if stored.original_session_start.tzinfo is None else stored.original_session_start
     if stored.revoked:
         # This token was already rotated once and is being replayed — the
-        # classic stolen-credential signal. Kill the entire session family so
-        # the attacker's copy cannot outrun the legitimate client.
-        db.query(RefreshToken).filter(
-            RefreshToken.user_id == stored.user_id,
-            RefreshToken.revoked == False,
-        ).update({RefreshToken.revoked: True}, synchronize_session=False)
-        db.commit()
+        # classic stolen-credential signal. Kill this login's session family,
+        # including already-issued access tokens, so the attacker's copy
+        # cannot outrun the legitimate client.
+        _revoke_refresh_family(
+            db, stored.user_id, session_start=session_start, invalidate_access=True
+        )
         raise HTTPException(status_code=401, detail="Invalid refresh token")
     expires_at = stored.expires_at.replace(tzinfo=timezone.utc) if stored.expires_at.tzinfo is None else stored.expires_at
-    session_start = stored.original_session_start.replace(tzinfo=timezone.utc) if stored.original_session_start.tzinfo is None else stored.original_session_start
     if expires_at <= now:
         stored.revoked = True; db.commit()
         raise HTTPException(status_code=401, detail="Refresh token expired")
     if now >= session_start + timedelta(days=MAX_SESSION_LIFETIME_DAYS):
-        db.query(RefreshToken).filter(RefreshToken.user_id == stored.user_id, RefreshToken.revoked == False).update({RefreshToken.revoked: True}, synchronize_session=False)
-        db.commit()
+        _revoke_refresh_family(
+            db, stored.user_id, session_start=session_start, invalidate_access=True
+        )
         raise HTTPException(status_code=401, detail="Session has exceeded maximum lifetime")
     user = db.query(User).filter(User.id == stored.user_id).first()
     if not user:
         raise HTTPException(status_code=401, detail="Invalid refresh token")
-    stored.revoked = True
-    db.commit()
-    new_refresh = create_refresh_token_for_user(user, db, original_session_start=session_start, request=request)
+
+    # Claim the token atomically. Two concurrent refreshes used to both read
+    # revoked=False, both mark it revoked, and both mint a valid replacement —
+    # defeating single-use rotation. The conditional UPDATE lets SQLite
+    # serialize the claim so exactly one request can win.
+    claimed = db.query(RefreshToken).filter(
+        RefreshToken.id == stored.id,
+        RefreshToken.revoked == False,
+    ).update({RefreshToken.revoked: True}, synchronize_session=False)
+    if claimed != 1:
+        db.commit()
+        _revoke_refresh_family(
+            db, stored.user_id, session_start=session_start, invalidate_access=True
+        )
+        raise HTTPException(status_code=401, detail="Invalid refresh token")
+
+    # Insert the replacement in the same transaction as the claim. If this
+    # commit fails, the old token is not silently burned without a successor.
+    new_refresh = create_refresh_token_for_user(
+        user, db, original_session_start=session_start, request=request, commit=False
+    )
     access_token = create_access_token(user.username, user.id, user.token_version)
+    db.commit()
     return {"access_token": access_token, "refresh_token": new_refresh, "token_type": "bearer", "username": user.username}
 
 
 @router.post("/logout")
 def logout(payload: RefreshRequest, db: Annotated[Session, Depends(get_db)]):
     stored = db.query(RefreshToken).filter(RefreshToken.token_hash == _hash_refresh_token(payload.refresh_token)).first()
-    if not stored or stored.revoked:
+    if not stored:
         raise HTTPException(status_code=400, detail="Invalid refresh token")
-    stored.revoked = True
-    db.commit()
+    session_start = stored.original_session_start.replace(tzinfo=timezone.utc) if stored.original_session_start.tzinfo is None else stored.original_session_start
+    # Revoke the whole login session, not just the row we read. A concurrent
+    # /auth/refresh may already have rotated this token; revoking only the old
+    # row left the child refresh token active after a successful logout.
+    _revoke_refresh_family(db, stored.user_id, session_start=session_start)
     return {"detail": "Logged out"}
 
 

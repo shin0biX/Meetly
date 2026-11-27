@@ -8,29 +8,44 @@ import os
 from urllib.parse import urlsplit
 
 ALGORITHM = "HS256"
-# Access tokens are short-lived (30 minutes by default) and may be renewed while valid
+
+# Load .env before reading any setting. Previously only the JWT secret loader
+# called load_dotenv(), so token lifetimes configured there were silently
+# ignored while environment variables worked.
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
+
+
+def _positive_int(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name) or default)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a positive integer") from exc
+    if value <= 0:
+        raise RuntimeError(f"{name} must be a positive integer")
+    return value
+
+
+# Access tokens are short-lived (20 minutes by default) and may be renewed while valid
 # (see the /auth/refresh endpoint), so active users stay signed in without
-# re-entering credentials. Override with the MEETLY_TOKEN_EXPIRE_MINUTES
-# environment variable (value in minutes) for a shorter/longer window.
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.environ.get("MEETLY_ACCESS_TOKEN_EXPIRE_MINUTES") or 20)
-REFRESH_TOKEN_EXPIRE_DAYS = int(os.environ.get("MEETLY_REFRESH_TOKEN_EXPIRE_DAYS") or 30)
-MAX_SESSION_LIFETIME_DAYS = int(os.environ.get("MEETLY_MAX_SESSION_LIFETIME_DAYS") or 60)
-GUEST_TOKEN_EXPIRE_HOURS = int(os.environ.get("MEETLY_GUEST_TOKEN_EXPIRE_HOURS") or 24)
+# re-entering credentials. Override with MEETLY_ACCESS_TOKEN_EXPIRE_MINUTES.
+ACCESS_TOKEN_EXPIRE_MINUTES = _positive_int("MEETLY_ACCESS_TOKEN_EXPIRE_MINUTES", 20)
+REFRESH_TOKEN_EXPIRE_DAYS = _positive_int("MEETLY_REFRESH_TOKEN_EXPIRE_DAYS", 30)
+MAX_SESSION_LIFETIME_DAYS = _positive_int("MEETLY_MAX_SESSION_LIFETIME_DAYS", 60)
+GUEST_TOKEN_EXPIRE_HOURS = _positive_int("MEETLY_GUEST_TOKEN_EXPIRE_HOURS", 24)
 
 
 def _load_secret() -> str:
     secret = os.environ.get("MEETLY_SECRET_KEY", "").strip()
     if not secret:
-        try:
-            from dotenv import load_dotenv
-            load_dotenv()
-            secret = os.environ.get("MEETLY_SECRET_KEY", "").strip()
-        except Exception:
-            secret = ""
-    if not secret:
         raise RuntimeError(
             "MEETLY_SECRET_KEY is not set. Set it in the environment or a .env file."
         )
+    if len(secret.encode("utf-8")) < 32:
+        raise RuntimeError("MEETLY_SECRET_KEY must be at least 32 bytes long")
     return secret
 
 
@@ -73,8 +88,11 @@ def is_allowed_origin(origin: str) -> bool:
     # "172.16.foo.com" pass the private-network check and open a cross-origin
     # WebSocket to a victim's Meetly session.
     try:
-        host = urlsplit(clean_origin).hostname or ""
+        parsed = urlsplit(clean_origin)
+        host = parsed.hostname or ""
     except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"}:
         return False
     if not host:
         return False

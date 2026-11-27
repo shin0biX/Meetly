@@ -59,11 +59,15 @@ _ticket_lock = Lock()
 
 
 def _load_env() -> None:
-    """Load TURN configuration from .env if not already in the environment."""
+    """Refresh TURN configuration from the environment/.env.
+
+    Do not return early just because one related variable is present: a
+    deployment may provide TURN_URLS in the environment and the matching
+    secret in .env. load_dotenv() does not override existing environment
+    values, so re-reading is safe and fills in the missing fields.
+    """
     global TURN_SECRET, TURN_REALM, TURN_URLS, TURN_STATIC_AUTH_SECRET, TURN_USERNAME, TURN_PASSWORD
-    global CF_TURN_KEY_ID, CF_TURN_API_TOKEN
-    if TURN_SECRET or TURN_URLS or TURN_STATIC_AUTH_SECRET or TURN_USERNAME or CF_TURN_KEY_ID:
-        return
+    global CF_TURN_KEY_ID, CF_TURN_API_TOKEN, CF_TURN_ENDPOINT, CF_TURN_TTL
     try:
         from dotenv import load_dotenv
         load_dotenv()
@@ -75,6 +79,9 @@ def _load_env() -> None:
         TURN_PASSWORD = os.environ.get("TURN_PASSWORD", "").strip()
         CF_TURN_KEY_ID = os.environ.get("CF_TURN_KEY_ID", "").strip()
         CF_TURN_API_TOKEN = os.environ.get("CF_TURN_API_TOKEN", "").strip()
+        CF_TURN_ENDPOINT = os.environ.get("CF_TURN_ENDPOINT", "").strip() or \
+            "https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers"
+        CF_TURN_TTL = int(os.environ.get("CF_TURN_TTL", "86400"))
     except Exception:
         pass
 
@@ -156,7 +163,7 @@ def _validate_ticket(ticket: str, room_code: str) -> bool:
         if expiry <= time.time():
             _turn_tickets.pop(ticket, None)
             return False
-        return secrets.compare_digest(ticket_room, room_code)
+        return secrets.compare_digest(ticket_room.encode("utf-8"), room_code.encode("utf-8"))
 
 
 @router.get("/credentials", response_model=TurnCredentials)
@@ -184,13 +191,13 @@ def get_turn_credentials(
                     _cf_cache["expires"] = now + CF_TURN_TTL - 300
         if ice is None:
             raise HTTPException(status_code=502, detail="TURN provider unavailable")
-        expires = datetime.now(timezone.utc).timestamp() + ttl
+        expires = datetime.now(timezone.utc).timestamp() + CF_TURN_TTL
         return TurnCredentials(
             url=ice["urls"][0],
             urls=ice["urls"],
             username=ice["username"],
             credential=ice["credential"],
-            ttl=ttl,
+            ttl=CF_TURN_TTL,
             expires_at=str(expires),
         )
 
@@ -203,14 +210,16 @@ def get_turn_credentials(
             ).decode()
         else:
             username, credential = TURN_USERNAME, TURN_PASSWORD
-        expires = datetime.now(timezone.utc).timestamp() + ttl
+        # Static provider credentials do not expire on Meetly's timeline;
+        # short-lived HMAC usernames do.
+        expires = datetime.now(timezone.utc).timestamp() + ttl if TURN_STATIC_AUTH_SECRET else None
         return TurnCredentials(
             url=TURN_URLS[0],
             urls=TURN_URLS,
             username=username,
             credential=credential,
-            ttl=ttl,
-            expires_at=str(expires),
+            ttl=ttl if TURN_STATIC_AUTH_SECRET else 0,
+            expires_at=str(expires) if expires is not None else "",
         )
 
     # Local coturn mode.

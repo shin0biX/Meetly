@@ -48,8 +48,8 @@ class LiveKitConnectionInfo(BaseModel):
 
 def _load_env() -> None:
     global LIVEKIT_API_KEY, LIVEKIT_API_SECRET, LIVEKIT_URL
-    if LIVEKIT_API_KEY:
-        return
+    # Re-read every field. Returning early when only the key was present
+    # silently ignored a secret/URL supplied in .env.
     try:
         from dotenv import load_dotenv
         load_dotenv()
@@ -157,6 +157,7 @@ async def remove_livekit_participant(room_code: str, identity: str) -> None:
         return
 
     from livekit import api
+    from livekit.protocol.room import RoomParticipantIdentity
 
     # The browser-facing LIVEKIT_URL is commonly wss://; the server API accepts
     # the corresponding HTTPS host. The Python SDK also performs this conversion
@@ -173,7 +174,16 @@ async def remove_livekit_participant(room_code: str, identity: str) -> None:
         api_secret=LIVEKIT_API_SECRET,
     ) as lkapi:
         await lkapi.room.remove_participant(
-            api.proto_room.RoomParticipantIdentity(room=room_code, identity=identity)
+            RoomParticipantIdentity(
+                room=room_code,
+                identity=identity,
+                # Explicitly revoke media tokens issued before the removal,
+                # with a one-minute clock-skew buffer. The old code referenced
+                # api.proto_room, which does not exist in current livekit-api
+                # releases, so every removal failed silently in the caller's
+                # exception handler.
+                revoke_token_ts=int(time.time()) - 60,
+            )
         )
 
 
