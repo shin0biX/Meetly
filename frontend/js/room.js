@@ -96,6 +96,8 @@
         isScreenSharing: false,
         peers: new Map(),     // remoteId -> RTCPeerConnection
         peerNames: new Map(), // remoteId -> name
+        peerMicOn: new Map(), // remoteId -> mic on (bool)
+        peerCamOn: new Map(), // remoteId -> cam on (bool)
         // Ids the server has announced as left. Signaling that is already in
         // flight when a peer leaves (a late offer) would otherwise recreate its
         // PeerConnection, putting someone who has gone back in the count until
@@ -253,6 +255,11 @@
             }
             setTileCameraState('me', state.camOn);
             setTileMicState('me', state.micOn);
+            // Publish the real device state. Previously the roster kept the
+            // server defaults (mic/cam on) for a participant whose permission
+            // was denied, so every other client showed them as unmuted.
+            setCamState(state.camOn);
+            setMicState(state.micOn);
             updateGridLayout();
         } catch (err) {
             console.warn('initLocalStream error:', err);
@@ -261,6 +268,8 @@
             state.micOn = false;
             setTileCameraState('me', false);
             setTileMicState('me', false);
+            setCamState(false);
+            setMicState(false);
             updateGridLayout();
             showToast('Camera/Microphone notice: ' + err.message, 'info', 4000);
         }
@@ -315,6 +324,15 @@
 
         if (state.peerHands.get(id) || (isSelf && state.handRaised)) {
             tile.querySelector('.tile-hand-badge')?.classList.remove('hidden');
+        }
+
+        // Peers can join with mic/cam already off (denied permission, or they
+        // muted before we rendered their tile). Apply the roster state now so
+        // a remote tile doesn't show a black "live" camera or an unmuted mic
+        // icon until that peer happens to toggle something.
+        if (!isSelf) {
+            if (state.peerMicOn.has(id)) setTileMicState(id, state.peerMicOn.get(id));
+            if (state.peerCamOn.has(id)) setTileCameraState(id, state.peerCamOn.get(id));
         }
 
         return tile;
@@ -602,11 +620,17 @@
         }
         earlyIce.delete(remoteId);
         state.peerNames.delete(remoteId);
+        state.peerMicOn.delete(remoteId);
+        state.peerCamOn.delete(remoteId);
         state.peerRoles.delete(remoteId);
         state.peerHands.delete(remoteId);
         state.peerForceMuted.delete(remoteId);
         state.peerCamForcedOff.delete(remoteId);
         updateChatTargetOptions();
+        // LiveKit renders a screen share as its own tile ("<id>-screen"); the
+        // WebSocket peer-left can arrive before LiveKit's ParticipantDisconnected,
+        // so drop it here too or it lingers on the stage forever.
+        removeTile(remoteId + '-screen');
         removeTile(remoteId);
         updateGridLayout();
         if (state.peerNames.size === 0) {
@@ -620,6 +644,8 @@
         state.peers.clear();
         earlyIce.clear();
         state.peerNames.clear();
+        state.peerMicOn.clear();
+        state.peerCamOn.clear();
         state.peerRoles.clear();
         state.peerHands.clear();
         state.peerForceMuted.clear();
@@ -983,6 +1009,8 @@
                         state.peerHands.set(p.id, !!p.hand_raised);
                         state.peerForceMuted.set(p.id, !!p.host_muted);
                         state.peerCamForcedOff.set(p.id, !!p.host_cam_off);
+                        state.peerMicOn.set(p.id, p.mic_on !== false);
+                        state.peerCamOn.set(p.id, p.cam_on !== false);
                     });
                 }
                 // Roster metadata for both modes.
@@ -993,6 +1021,8 @@
                         state.peerHands.set(p.id, !!p.hand_raised);
                         state.peerForceMuted.set(p.id, !!p.host_muted);
                         state.peerCamForcedOff.set(p.id, !!p.host_cam_off);
+                        state.peerMicOn.set(p.id, p.mic_on !== false);
+                        state.peerCamOn.set(p.id, p.cam_on !== false);
                     });
                 }
 
@@ -1025,6 +1055,10 @@
                 state.peerHands.set(data.id, !!data.hand_raised);
                 state.peerForceMuted.set(data.id, !!data.host_muted);
                 state.peerCamForcedOff.set(data.id, !!data.host_cam_off);
+                state.peerMicOn.set(data.id, data.mic_on !== false);
+                state.peerCamOn.set(data.id, data.cam_on !== false);
+                setTileMicState(data.id, data.mic_on !== false);
+                setTileCameraState(data.id, data.cam_on !== false);
                 setConnBadgeStatus(`${state.peerNames.size + 1} in call`, 'connected');
                 updateChatTargetOptions();
                 updatePeopleList();
@@ -1149,14 +1183,19 @@
                 break;
 
             case 'peer-mic-state':
+                state.peerMicOn.set(data.id, !!data.on);
+                // Always update the forced flag: a host release arrives without
+                // "forced" (or with forced:false), and leaving the old true
+                // value made every client keep offering "Allow microphone".
+                state.peerForceMuted.set(data.id, !!data.forced);
                 setTileMicState(data.id, !!data.on);
-                if ('forced' in data) state.peerForceMuted.set(data.id, !!data.forced);
                 updatePeopleList();
                 break;
 
             case 'peer-cam-state':
+                state.peerCamOn.set(data.id, !!data.on);
+                state.peerCamForcedOff.set(data.id, !!data.forced);
                 setTileCameraState(data.id, !!data.on);
-                if ('forced' in data) state.peerCamForcedOff.set(data.id, !!data.forced);
                 updatePeopleList();
                 break;
 
@@ -1267,7 +1306,7 @@
         chatMessages.appendChild(div);
         chatMessages.scrollTop = chatMessages.scrollHeight;
 
-        if (!state.drawerOpen || state.activeDrawerTab !== 'chat') {
+        if (!self && (!state.drawerOpen || state.activeDrawerTab !== 'chat')) {
             state.unreadCount++;
             if (unreadBadge) {
                 unreadBadge.textContent = state.unreadCount > 9 ? '9+' : state.unreadCount;
@@ -1785,6 +1824,16 @@
 
     // WebSocket Lifecycle
     function connectWebSocket() {
+        // Drop any previous socket without letting its close handler kick off a
+        // second reconnect loop (guest re-join / retry paths can get here while
+        // an old socket is still around).
+        if (state.ws) {
+            state.ws.onopen = null;
+            state.ws.onmessage = null;
+            state.ws.onclose = null;
+            try { state.ws.close(); } catch (_) {}
+        }
+
         const proto = location.protocol === 'https:' ? 'wss' : 'ws';
         state.ws = new WebSocket(`${proto}://${location.host}/ws/${room}`);
 
@@ -1821,17 +1870,40 @@
             }
 
             if (event.code >= 4400 && event.code < 4500) {
+                // 4404: the room itself is gone (deleted / bad code).
+                if (event.code === 4404) {
+                    setConnBadgeStatus('Room not found', 'error');
+                    showToast('This room no longer exists.', 'error', 4000);
+                    sessionStorage.removeItem('meetly_room');
+                    setTimeout(() => {
+                        window.location.href = API.getToken() ? '/dashboard.html' : '/index.html';
+                    }, 1200);
+                    return;
+                }
+                // 4403: removed by a host. The 'kicked' message carries the
+                // explanation and does the redirect; don't log the user out.
+                if (event.code === 4403) {
+                    setConnBadgeStatus('Removed', 'error');
+                    return;
+                }
+
                 setConnBadgeStatus('Access Denied', 'error');
                 showToast('Unable to connect: ' + (event.reason || 'Authentication failed'), 'error', 5000);
                 // A room invite must remain usable for guests. Discard only the
-                // room-scoped guest credential when the server rejects it.
+                // room-scoped guest credential and let them re-enter a name.
                 if (!API.getToken()) {
                     sessionStorage.removeItem(`meetly_guest_token_${room}`);
                     guestToken = null;
-                    if (guestModal) {
-                        guestModal.classList.add('open');
-                        guestNameInput?.focus();
-                    }
+                    openGuestModal();
+                } else {
+                    // A rejected user token cannot recover by retrying: clear
+                    // the session and send the user through sign-in again,
+                    // returning to this room afterwards.
+                    API.removeToken();
+                    showToast('Your session expired. Please sign in again.', 'error', 4000);
+                    setTimeout(() => {
+                        window.location.href = `/index.html?redirect=${encodeURIComponent('/room.html?room=' + room)}`;
+                    }, 1200);
                 }
                 return;
             }
@@ -1980,6 +2052,10 @@
                         appendChat(m.username, m.text, isSelf, time);
                     }
                 });
+                // Replaying stored history is not "new" activity; don't leave a
+                // backlog badge for messages that were already read.
+                state.unreadCount = 0;
+                if (unreadBadge) unreadBadge.style.display = 'none';
             }
         } catch (err) {
             console.log('Chat history notice:', err);
@@ -1994,7 +2070,21 @@
             await refreshSession();
             token = API.getToken();
             user = API.getUser();
-            if (token && user?.username) name = user.username;
+            if (token && user?.username) {
+                name = user.username;
+            } else if (token) {
+                // Token exists but the cached user record is missing (cleared
+                // storage, partial login): ask the server instead of joining
+                // with an empty display name and a "?" self tile.
+                try {
+                    const me = await apiFetch('/auth/me');
+                    if (me && me.username) {
+                        name = me.username;
+                        user = me;
+                        API.setUser(me);
+                    }
+                } catch (_) {}
+            }
             // Chat history is loaded after the WebSocket 'joined' message so a
             // first-time guest already has its server-issued room credential.
             // Media init happens once the WS 'joined' message tells us which
@@ -2008,26 +2098,37 @@
     }
 
     // Bootstrap: check if logged in or guest
-    if (!token && !name) {
-        // Show guest modal to ask for display name
-        if (guestModal) {
-            guestModal.classList.add('open');
-            setTimeout(() => guestNameInput?.focus(), 150);
+    // The guest form is bound unconditionally: the server can reject a stored
+    // guest token at any time (expired credential, rotated secret), and the
+    // old code only bound the Join button on a first visit where no name was
+    // stored yet — leaving returning guests with a modal whose button did
+    // nothing.
+    function openGuestModal() {
+        if (!guestModal) return;
+        guestModal.classList.add('open');
+        setTimeout(() => guestNameInput?.focus(), 150);
+    }
 
-            document.getElementById('guest-join-btn')?.addEventListener('click', () => {
-                const inputName = guestNameInput.value.trim();
-                name = inputName || `Guest_${Math.floor(1000 + Math.random() * 9000)}`;
-                sessionStorage.setItem('meetly_guest_name', name);
-                guestModal.classList.remove('open');
-                startCallSession();
-            });
+    function joinAsGuest() {
+        const inputName = guestNameInput ? guestNameInput.value.trim() : '';
+        name = inputName || `Guest_${Math.floor(1000 + Math.random() * 9000)}`;
+        sessionStorage.setItem('meetly_guest_name', name);
+        guestModal?.classList.remove('open');
+        state.reconnecting = false;
+        state.reconnectAttempts = 0;
+        startCallSession();
+    }
 
-            guestNameInput?.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    document.getElementById('guest-join-btn')?.click();
-                }
-            });
+    document.getElementById('guest-join-btn')?.addEventListener('click', joinAsGuest);
+    guestNameInput?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            joinAsGuest();
         }
+    });
+
+    if (!token && !name) {
+        openGuestModal();
     } else {
         startCallSession();
     }
